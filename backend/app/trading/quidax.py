@@ -36,11 +36,14 @@ def identifier(value):
 
 
 class Quidax:
-    def __init__(self, api_key):
+    def __init__(self, api_key=None):
+        self.headers = {"Accept": "application/json"}
+        self.deadline = None
+        if api_key is None:
+            return
         if not re.fullmatch(r"[A-Za-z0-9._~+/=-]{1,2048}", api_key):
             raise QuidaxConnectionError("Invalid Quidax credential format")
-        self.headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
-        self.deadline = None
+        self.headers["Authorization"] = f"Bearer {api_key}"
 
     def request(self, path, *, params=None, order=None):
         timeout = (3, 5)
@@ -150,6 +153,24 @@ class Quidax:
         if bid > ask:
             raise QuidaxConnectionError("Quidax order book is crossed")
         return dict(bid=bid, bid_qty=bid_qty, ask=ask, ask_qty=ask_qty)
+
+    def market_ticker(self):
+        data = self.request("/markets/tickers/btcngn")
+        try:
+            ticker = data["btcngn"]["ticker"]
+            last = decimal(ticker["last"])
+        except (KeyError, TypeError):
+            raise QuidaxConnectionError("Quidax ticker is unavailable") from None
+        if not last:
+            raise QuidaxConnectionError("Quidax ticker is unavailable")
+        bid = ask = None
+        try:
+            buy, sell = decimal(ticker.get("buy")), decimal(ticker.get("sell"))
+            if 0 < buy <= sell:
+                bid, ask = buy, sell
+        except QuidaxConnectionError:
+            pass
+        return dict(last=last, bid=bid, ask=ask)
 
     def candles(self, tick):
         trades = self.request("/trades/btcngn")

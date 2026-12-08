@@ -140,6 +140,28 @@ class Store:
                 SET ciphertext=excluded.ciphertext, updated_at=now()
             """, (user_id, envelope))
 
+    def save_market(self, tick, observation, evaluated_at):
+        with self.connect() as conn:
+            conn.execute("""
+                INSERT INTO pilot_market_observation VALUES ('btcngn',%s,%s,%s)
+                ON CONFLICT (market) DO UPDATE SET
+                    attempted_tick=excluded.attempted_tick,
+                    observed=COALESCE(excluded.observed,pilot_market_observation.observed),
+                    evaluated_at=COALESCE(excluded.evaluated_at,pilot_market_observation.evaluated_at)
+                WHERE excluded.attempted_tick > pilot_market_observation.attempted_tick
+            """, (tick, record(observation) if observation is not None else None, evaluated_at))
+
+    def read_market(self):
+        with self.connect() as conn:
+            row = conn.execute("""
+                SELECT attempted_tick,observed::text,evaluated_at
+                FROM pilot_market_observation WHERE market='btcngn'
+            """).fetchone()
+        if row:
+            tick, observed, evaluated_at = row
+            return tick, json.loads(observed, object_hook=decode) if observed else None, evaluated_at
+        return None
+
     def users_for_tick(self, tick):
         with self.connect() as conn:
             conn.execute("INSERT INTO pilot_ticks(tick) VALUES (%s) ON CONFLICT DO NOTHING", (tick,))

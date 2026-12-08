@@ -10,9 +10,29 @@ export type Slot = {
   sell_target: string | null
   estimated: string | null
   average_buy: string | null
+  market_profit?: string | null
+  market_return?: string | null
 }
 
-type Fill = { qty: string; price: string; fee: string; currency: string }
+type BuyCondition = 'unavailable' | 'waiting_dip' | 'waiting_rebound' | 'opportunity'
+
+export type MarketObservation = {
+  last?: string
+  bid?: string | null
+  ask?: string | null
+  quote_source?: 'book' | 'ticker' | null
+  high?: string | null
+  dip?: string | null
+  rebound?: string | null
+  freshness: 'unavailable' | 'fresh' | 'stale'
+  condition: BuyCondition
+  signal: BuyCondition | 'paused' | 'used'
+  observed_at?: number
+  evaluated_at: number | null
+  next_at: number
+}
+
+type Fill = { qty: string; price: string; fee: string; currency: string; fee_source?: 'modeled' }
 type Order = {
   id: string; side: 'buy' | 'sell'; qty: string; status: string; limit: string
   exchange_id: string | null; remaining: string; fills: Record<string, Fill>
@@ -50,6 +70,7 @@ type Account = {
   wallet_ngn?: string | null
   can_connect?: boolean
   execution_enabled?: boolean
+  market?: MarketObservation
   slots: Slot[]
   archive: Pick<Slot, 'id' | 'qty' | 'cost' | 'realized'>[]
   orders: Order[]

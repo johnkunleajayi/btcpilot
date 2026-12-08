@@ -1,3 +1,4 @@
+import logging
 import re
 import time
 from datetime import datetime
@@ -5,10 +6,12 @@ from decimal import Decimal, InvalidOperation
 from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 
+import logging
 import requests
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, RedirectResponse
+from psycopg import Error as DatabaseError
 from psycopg.errors import UniqueViolation
 from starlette.concurrency import run_in_threadpool
 from google.auth.exceptions import GoogleAuthError
@@ -22,6 +25,7 @@ from .trading.scheduler import fixture, run_tick, synthetic_market
 from .security import CredentialVault, equal, pkce, token
 from .trading.live import fresh_state, pending, target
 from .trading.live_service import LiveService
+from .trading.market import dashboard_market, observe_market
 from .trading.quidax import QuidaxConnectionError
 from .store import Store
 
@@ -130,13 +134,24 @@ def create_app(config=None, store=None):
                 "wallet_ngn": state["wallet"]["ngn"]["balance"] if state["wallet"] else None,
                 "can_connect": vault is not None, "execution_enabled": live.enabled,
             }
+        can_buy = state["buy"] and (
+            connected and live.enabled and not any(o["status"] == "unknown" for o in pending(state))
+            if live_mode else state["consent"]
+        )
+        market = dashboard_market(db.read_market(), state, can_buy=can_buy, now=int(time.time()))
         quote = state.get("last_quote")
         slots = []
         for slot in state["slots"]:
             qty, sell_target = target(slot) if live_mode else sell_terms(slot)
+            multiplier = 1 if live_mode else 1 - FEE
+            market_bid = market.get("bid")
+            market_profit = (qty * market_bid * multiplier - slot["cost"]
+                             if qty and market_bid is not None else None)
             slots.append({
-                **slot, "sell_target": sell_target,
-                "estimated": qty * quote["bid"] * (1 if live_mode else 1 - FEE) - slot["cost"]
+                **slot, "sell_target": sell_target, "market_profit": market_profit,
+                "market_return": market_profit * 100 / slot["cost"]
+                if market_profit is not None and slot["cost"] else None,
+                "estimated": qty * quote["bid"] * multiplier - slot["cost"]
                 if quote and slot["qty"] else None,
                 "average_buy": slot["buy_value"] / slot["buy_qty"] if slot["buy_qty"] else None,
             })
@@ -155,7 +170,7 @@ def create_app(config=None, store=None):
             "available": (None if state["wallet"] is None else max(Decimal(0), state["cash"] - reserved))
             if live_mode else state["cash"] - reserved,
             "reserved": reserved, "btc": None if live_mode and state["wallet"] is None else state["btc"],
-            "slots": slots, "archive": state["archive"], "orders": orders,
+            "slots": slots, "archive": state["archive"], "orders": orders, "market": market,
         })
 
     @application.get("/api/auth/google")
@@ -337,6 +352,10 @@ def create_app(config=None, store=None):
             result = {"tick": tick, "users_processed": run_tick(db, candles, quote, tick, now)}
             if vault:
                 result["live_users_processed"] = live.run_tick(tick)
+            try:
+                observe_market(db, tick, config["QUIDAX_MARKET_DATA_KEY"])
+            except DatabaseError:
+                logging.getLogger(__name__).warning("Market observation could not be saved")
             return result
         except (ValueError, OSError, KeyError, InvalidOperation):
             raise HTTPException(503, "Paper market fixture unavailable or invalid") from None

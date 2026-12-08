@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api, ApiError, type Dashboard, type Payload, type Submit } from '../api/paper'
 import { AccountMenu } from '../components/AccountMenu'
+import { MarketIntelligence } from '../components/MarketIntelligence'
 import { Metric } from '../components/Metric'
 import { PositionCard } from '../components/PositionCard'
 import { format } from '../format'
@@ -157,11 +158,12 @@ export function DashboardPage() {
           <button disabled={busy || (live && !account.connected)}>{account.slots.length ? 'Reset allocation' : 'Set allocation'}</button>
         </form>
       </section>
+      <MarketIntelligence market={account.market} live={live === true} />
       <section className={panel}>
         <h2 className="mb-4 text-2xl font-semibold">Positions</h2>
         {account.slots.length ? <div className="grid gap-4 lg:grid-cols-3">
           {account.slots.map((slot, index) => <PositionCard key={slot.id + ':' + slot.holding + ':' + slot.sell_target}
-            slot={slot} index={index} busy={busy} submit={submit} />)}
+            slot={slot} index={index} marketBid={account.market?.bid} busy={busy} submit={submit} />)}
         </div> : <p>Set an allocation to create three position budgets.</p>}
       </section>
       <section className={panel}>
@@ -173,7 +175,7 @@ export function DashboardPage() {
           </summary>
           <p className="mt-2">{order.exchange_id ?? 'Awaiting exchange order ID'} · {order.remaining} BTC remaining</p>
           {Object.entries(order.fills).map(([id, fill]) => <p key={id}>
-            {fill.qty} BTC at {format(fill.price)} · fee {fill.fee} {fill.currency}
+            {fill.qty} BTC at {format(fill.price)} · {fill.fee_source === 'modeled' ? 'modeled fee' : 'fee'} {fill.fee} {fill.currency}
           </p>)}
         </details>) : <p>{live ? 'No live orders yet.' : 'No paper orders yet.'}</p>}
       </section>

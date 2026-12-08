@@ -291,6 +291,7 @@ class LiveTests(TestCase):
 
     def test_live_authentication_csrf_and_schedule_wiring(self):
         db = Mock()
+        db.read_market.return_value = None
         db.identify.return_value = self.user
         db.limited.return_value = False
         application = create_app(dict(CRON_SECRET="x" * 32, QUIDAX_LIVE_ENABLED="false",
@@ -316,6 +317,7 @@ class LiveTests(TestCase):
             self.assertEqual(response.json(), {"ok": True})
             connect.assert_called_once_with(self.user, "connect", "mock-key")
         with patch("app.main.time.time", return_value=TICK), patch("app.main.run_tick", return_value=1), \
+                patch("app.main.observe_market"), \
                 patch("app.main.LiveService.run_tick", return_value=2) as live_tick:
             response = browser.post("/internal/scheduled", headers={
                 "Authorization": "Bearer " + "x" * 32,

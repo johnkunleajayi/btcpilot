@@ -193,6 +193,7 @@ def post_action(client, operation, fields, session):
 class WebTests(unittest.TestCase):
     def setUp(self):
         self.db = Mock()
+        self.db.read_market.return_value = None
         self.db.limited.return_value = False
         self.client = TestClient(create_app(app_config(), self.db), follow_redirects=False)
 
@@ -277,10 +278,14 @@ class WebTests(unittest.TestCase):
         self.assertEqual(conn.execute.call_args.args[1], (user,))
 
     def test_delayed_delivery_uses_original_tick_and_skips_stale(self):
-        with patch("app.main.time.time", return_value=RECOVERY + 850), patch("app.main.run_tick", return_value=1) as run:
+        with patch("app.main.observe_market") as observe, \
+                patch("app.main.time.time", return_value=RECOVERY + 850), \
+                patch("app.main.run_tick", return_value=1) as run:
             response = self.client.post("/internal/scheduled", headers=schedule_headers())
             self.assertEqual(response.json(), {"tick": RECOVERY, "users_processed": 1})
             self.assertEqual(run.call_args.args[-2:], (RECOVERY, RECOVERY + 850))
+            self.assertEqual(observe.call_args.args[:2], (self.db, RECOVERY))
+            observe.assert_called_once()
         with patch("app.main.time.time", return_value=RECOVERY + 900), patch("app.main.run_tick") as run:
             response = self.client.post("/internal/scheduled", headers=schedule_headers())
             self.assertEqual(response.json()["skipped"], "stale")
@@ -358,7 +363,7 @@ class PostgreSQLTests(unittest.TestCase):
         ]
         for operation, fields in actions:
             self.assertEqual(post_action(client, operation, fields, "session-a").status_code, 200)
-        with patch("app.main.time.time", return_value=RECOVERY):
+        with patch("app.main.time.time", return_value=RECOVERY), patch("app.main.observe_market"):
             response = client.post("/internal/scheduled", headers=schedule_headers())
             self.assertEqual(response.json()["users_processed"], 2)
             self.assertEqual(client.post("/internal/scheduled", headers=schedule_headers()).json()["users_processed"], 0)

@@ -68,8 +68,13 @@ def sell_terms(slot):
 
 
 def detect(candles, cutoff):
-    """Candles are indexed by UTC close, ascending, with string Decimal prices."""
+    return buy_conditions(candles, cutoff)["event"]
+
+
+def buy_conditions(candles, cutoff):
+    """Evaluate finalized one-minute candles and expose the detector's thresholds."""
     history = []
+    dip_peak = None
     trough = None
     last_event = None
     rearm_after = -1
@@ -84,25 +89,34 @@ def detect(candles, cutoff):
         history = [point for point in history if point[0] > close_time - 3600]
         if trough and (trough[0][0] <= close_time - 3600 or trough[1] <= close_time - 3600):
             trough = None
+        candidates = [point for point in history if point[0] > rearm_after]
+        dip_peak = trough[0] if trough else max(candidates, key=lambda point: (point[1], point[0]), default=None)
         if len(history) == 59:
             if trough and close >= trough[2] * D("1.005") and low >= trough[2]:
                 peak, low_time, _ = trough
-                last_event = (f"{peak[0]}:{low_time}:{close_time}", close_time)
+                last_event = (f"{peak[0]}:{low_time}:{close_time}", close_time, trough)
                 rearm_after = close_time
                 trough = None
             else:
-                candidates = [point for point in history if point[0] > rearm_after]
                 if trough and low < trough[2]:
                     trough = (trough[0], close_time, low)
                 elif trough is None and candidates:
-                    peak = max(candidates, key=lambda point: (point[1], point[0]))
+                    peak = dip_peak
                     if low <= peak[1] * D("0.98"):
                         trough = (peak, close_time, low)
         history.append((close_time, high))
-    if (history and len(history) == 60 and history[-1][0] == cutoff
-            and last_event and cutoff - INTERVAL < last_event[1] <= cutoff):
-        return last_event[0]
-    return None
+    if len(history) != 60 or history[-1][0] != cutoff:
+        return dict(status="unavailable", high=None, dip=None, rebound=None, event=None)
+    qualifying = last_event and cutoff - INTERVAL < last_event[1] <= cutoff
+    observed = last_event[2] if qualifying else trough
+    peak = observed[0] if observed else dip_peak
+    return dict(
+        status="opportunity" if qualifying else "waiting_rebound" if trough else "waiting_dip",
+        high=max(point[1] for point in history),
+        dip=peak[1] * D("0.98") if peak else None,
+        rebound=observed[2] * D("1.005") if observed else None,
+        event=last_event[0] if qualifying else None,
+    )
 
 
 def active(state, slot):

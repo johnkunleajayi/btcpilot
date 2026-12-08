@@ -1,0 +1,107 @@
+from decimal import Decimal as D
+from unittest import TestCase
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+
+from app.main import create_app
+from app.trading.engine import account, buy_conditions, detect, reset
+from app.trading.live import fresh_state
+from app.trading.market import dashboard_market, observe_market
+from app.trading.quidax import Quidax, QuidaxConnectionError
+from app.trading.scheduler import synthetic_market
+
+
+class MarketTests(TestCase):
+    def test_thresholds_are_from_the_same_detector_as_order_execution(self):
+        candles = [(n * 60, D(100), D(100), D(100)) for n in range(60)]
+        waiting = buy_conditions(candles, 3540)
+        self.assertEqual((waiting["status"], waiting["high"], waiting["dip"]),
+                         ("waiting_dip", D(100), D(98)))
+        candles.append((3600, D(100), D(97), D(100)))
+        dip = buy_conditions(candles, 3600)
+        self.assertEqual((dip["status"], dip["dip"], dip["rebound"]),
+                         ("waiting_rebound", D(98), D("97.485")))
+        self.assertIsNone(detect(candles, 3600))
+        candles.append((3660, D(98), D(97), D("97.485")))
+        recovery = buy_conditions(candles, 3660)
+        self.assertEqual(recovery["status"], "opportunity")
+        self.assertEqual(recovery["event"], "3540:3600:3660")
+        self.assertEqual(recovery["event"], detect(candles, 3660))
+        self.assertEqual(buy_conditions(candles, 3720)["status"], "unavailable")
+
+    @patch("app.trading.market.Quidax")
+    @patch("app.trading.market.time.time", return_value=4510)
+    def test_observer_uses_only_reads_and_keeps_prices_without_candles(self, _time, provider):
+        store = Mock()
+        client = provider.return_value
+        client.quote.return_value = dict(bid=D(72), ask=D(74))
+        client.market_ticker.return_value = dict(last=D(73), bid=D(71), ask=D(75))
+        client.candles.return_value, _ = synthetic_market(4500, 4500)
+        observe_market(store, 4500, "mock-market-key")
+        tick, snapshot, evaluated_at = store.save_market.call_args.args
+        self.assertEqual((tick, snapshot["last"], snapshot["status"], evaluated_at),
+                         (4500, D(73), "opportunity", 4510))
+        client.candles.side_effect = QuidaxConnectionError("Unavailable")
+        client.quote.side_effect = QuidaxConnectionError("Insufficient depth")
+        observe_market(store, 4500, "mock-market-key")
+        _, snapshot, evaluated_at = store.save_market.call_args.args
+        self.assertEqual(snapshot["status"], "unavailable")
+        self.assertEqual((snapshot["bid"], snapshot["ask"], snapshot["quote_source"]),
+                         (D(71), D(75), "ticker"))
+        self.assertIsNone(evaluated_at)
+        client.submit.assert_not_called()
+
+    def test_freshness_and_used_or_paused_signal(self):
+        state = account()
+        snapshot = dict(tick=4500, observed_at=4510, last=D(73), bid=D(72), ask=D(74),
+                        high=D(75), dip=D("73.50"), rebound=D(74), status="opportunity", event="event")
+        record = (4500, snapshot, 4511)
+        self.assertEqual(dashboard_market(record, state, can_buy=False, now=4515)["signal"], "paused")
+        state["events"]["event"] = "intent"
+        self.assertEqual(dashboard_market(record, state, can_buy=True, now=4515)["signal"], "used")
+        stale = dashboard_market(record, state, can_buy=True, now=5410)
+        self.assertEqual((stale["freshness"], stale["signal"], stale["bid"], stale["next_at"]),
+                         ("stale", "unavailable", D(72), 6300))
+        failed = dashboard_market((5400, snapshot, 4511), state, can_buy=True, now=4515)
+        self.assertEqual(failed["freshness"], "stale")
+
+    def test_dashboard_serves_the_same_snapshot_in_both_modes_without_evaluating(self):
+        db = Mock()
+        user = uuid4()
+        db.identify.return_value = user
+        paper = account()
+        db.read.return_value = (paper, {"id": user})
+        live = fresh_state()
+        live["cash"] = D(15000)
+        reset(live, D(15000), "allocation")
+        live["slots"][0].update(qty=D("0.00007992"), cost=D(5000))
+        snapshot = dict(tick=4500, observed_at=4510, last=D(72000000), bid=D(73000000),
+                        ask=D(74000000), high=None, dip=None, rebound=None,
+                        status="unavailable", event=None)
+        db.read_market.return_value = (4500, snapshot, None)
+        client = TestClient(create_app({"QUIDAX_VAULT_KEY": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}, db))
+        client.cookies.set("pilot_session", "session")
+        with patch("app.main.time.time", return_value=4515), \
+                patch("app.main.LiveService.get", return_value=(True, live)), \
+                patch("app.main.observe_market") as observer:
+            paper_response = client.get("/api/dashboard").json()
+            live_response = client.get("/api/dashboard?mode=live").json()
+        self.assertEqual(paper_response["market"], live_response["market"])
+        self.assertEqual(live_response["market"]["bid"], "73000000")
+        self.assertEqual(D(live_response["slots"][0]["market_profit"]), D(110))
+        self.assertEqual(D(live_response["slots"][0]["market_return"]), D("2.2"))
+        self.assertIsNone(live_response["slots"][1]["sell_target"])
+        observer.assert_not_called()
+
+    @patch("app.trading.quidax.requests.get")
+    def test_ticker_reads_documented_market_route_with_public_payload(self, get):
+        get.return_value = Mock(status_code=200, **{"json.return_value": {
+            "status": "success", "data": {"btcngn": {"ticker": {"last": D("70102305.0"), "buy": 70071403, "sell": 70404032}}},
+        }})
+        self.assertEqual(Quidax().market_ticker(),
+                         dict(last=D("70102305.0"), bid=D(70071403), ask=D(70404032)))
+        self.assertTrue(get.call_args.args[0].endswith("/markets/tickers/btcngn"))
+        self.assertNotIn("Authorization", get.call_args.kwargs["headers"])
+
