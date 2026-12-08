@@ -58,13 +58,17 @@ class Store:
                     conn.execute(file.read_text(encoding="utf-8"))
                     conn.execute("INSERT INTO pilot_migrations VALUES (%s)", (file.name,))
 
-    def login(self, subject, email, token):
+    def login(self, subject, email, token, *, display_name=None, photo_url=None):
+        initial = account()
+        initial["_account_profile"] = {"display_name": display_name, "photo_url": photo_url}
         with self.connect() as conn:
             user_id, = conn.execute("""
                 INSERT INTO pilot_users VALUES (%s,%s,%s,%s)
-                ON CONFLICT (google_subject) DO UPDATE SET email=excluded.email
+                ON CONFLICT (google_subject) DO UPDATE SET
+                    email=excluded.email,
+                    paper=jsonb_set(pilot_users.paper, '{_account_profile}', excluded.paper->'_account_profile')
                 RETURNING id
-            """, (uuid4(), subject, email, record(account()))).fetchone()
+            """, (uuid4(), subject, email, record(initial))).fetchone()
             conn.execute("DELETE FROM pilot_sessions WHERE expires_at <= now()")
             conn.execute("INSERT INTO pilot_sessions VALUES (%s,%s,now()+interval '8 hours')",
                          (digest(token), user_id))
@@ -114,11 +118,17 @@ class Store:
 
     def read(self, user_id):
         with self.connect() as conn:
-            value, saved = conn.execute("""
-                SELECT paper::text, EXISTS(SELECT 1 FROM pilot_credentials WHERE user_id=%s)
-                FROM pilot_users WHERE id=%s
-            """, (user_id, user_id)).fetchone()
-            return json.loads(value, object_hook=decode), saved
+            value, email = conn.execute("""
+                SELECT paper::text, email FROM pilot_users WHERE id=%s
+            """, (user_id,)).fetchone()
+            state = json.loads(value, object_hook=decode)
+            profile = state.pop("_account_profile", {})
+            return state, {
+                "id": user_id,
+                "display_name": profile.get("display_name") or email.partition("@")[0] or "BTCPilot account",
+                "email": email,
+                "photo_url": profile.get("photo_url"),
+            }
 
     def save_credential(self, user_id, vault, synthetic_key):
         """Server-only storage boundary. No route enables Quidax onboarding."""

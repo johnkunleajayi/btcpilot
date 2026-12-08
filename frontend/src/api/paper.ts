@@ -17,7 +17,21 @@ type Order = {
   exchange_id: string; remaining: string; fills: Record<string, Fill>
 }
 
+export type Profile = {
+  id: string
+  display_name: string
+  email: string
+  photo_url: string | null
+}
+
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message)
+  }
+}
+
 type Account = {
+  profile: Profile
   authenticated: true
   csrf: string
   reset_id: string
@@ -43,7 +57,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch('/api/' + path, { credentials: 'same-origin', ...init })
   if (!response.ok) {
     const error = await response.json().catch(() => null) as { detail?: unknown } | null
-    throw new Error(typeof error?.detail === 'string' ? error.detail : 'Request failed. Please try again.')
+    throw new ApiError(response.status, typeof error?.detail === 'string' ? error.detail : 'Request failed. Please try again.')
   }
   return response.json() as Promise<T>
 }

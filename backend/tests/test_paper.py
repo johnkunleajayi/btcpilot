@@ -197,11 +197,14 @@ class WebTests(unittest.TestCase):
         self.client = TestClient(create_app(app_config(), self.db), follow_redirects=False)
 
     def test_oauth_state_nonce_and_pkce(self):
-        self.assertEqual(self.client.get("/api/auth/google").status_code, 302)
+        response = self.client.get("/api/auth/google")
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("scope=openid+email+profile", response.headers["location"])
         _, state, nonce, verifier = self.db.challenge.call_args.args
         self.db.consume.return_value = (state, nonce, verifier)
         self.assertEqual(self.client.get("/api/auth/callback?state=wrong&code=code").status_code, 400)
-        claims = dict(sub="user", email="a@example.com", email_verified=True, nonce=nonce)
+        claims = dict(sub="user", email="a@example.com", email_verified=True, nonce=nonce,
+                      name="Ada Pilot", picture="https://lh3.googleusercontent.com/example")
         with patch("app.main.requests.post") as post, patch("app.main.verify_oauth2_token", return_value=claims) as verify:
             post.return_value.json.return_value = {"id_token": "mock-signed-token"}
             response = self.client.get(f"/api/auth/callback?state={state}&code=code")
@@ -210,6 +213,9 @@ class WebTests(unittest.TestCase):
             self.assertEqual(post.call_args.kwargs["data"]["code_verifier"], verifier)
             self.assertEqual(verify.call_args.args[-1], "test-client")
             self.db.login.assert_called_once()
+            self.assertEqual(self.db.login.call_args.kwargs, {
+                "display_name": "Ada Pilot", "photo_url": "https://lh3.googleusercontent.com/example",
+            })
             self.client.cookies.set("pilot_oauth", "challenge")
             claims["nonce"] = "invalid"
             self.assertEqual(self.client.get(f"/api/auth/callback?state={state}&code=code").status_code, 400)
@@ -232,11 +238,15 @@ class WebTests(unittest.TestCase):
         user = uuid4()
         self.client.cookies.set("pilot_session", "example")
         self.db.identify.return_value = user
-        self.db.read.return_value = (state, False)
+        profile = dict(id=user, display_name="Ada Pilot", email="ada@example.com",
+                       photo_url="https://lh3.googleusercontent.com/example")
+        self.db.read.return_value = (state, profile)
         self.db.edit.side_effect = lambda _: nullcontext((None, state))
-        response = self.client.get("/api/dashboard")
+        response = self.client.get(f"/api/dashboard?user_id={uuid4()}")
+        self.db.read.assert_called_once_with(user)
         self.assertEqual(response.headers["cache-control"], "no-store")
         account_view = response.json()
+        self.assertEqual(account_view["profile"], {**profile, "id": str(user)})
         self.assertEqual(len(account_view["slots"]), 3)
         self.assertIsInstance(account_view["slots"][0]["qty"], str)
         slot = state["slots"][0]
@@ -246,6 +256,25 @@ class WebTests(unittest.TestCase):
         self.assertEqual(post_action(self.client, "target", dict(form, holding="stale"), "example").status_code, 400)
         self.assertEqual(post_action(self.client, "target", form, "example").status_code, 200)
         self.assertEqual(slot["target"], D("70000000"))
+
+    def test_dashboard_omits_profile_for_missing_and_expired_sessions(self):
+        self.assertEqual(self.client.get("/api/dashboard").json(), {"authenticated": False})
+        self.client.cookies.set("pilot_session", "expired")
+        self.db.identify.return_value = None
+        self.assertEqual(self.client.get("/api/dashboard").json(), {"authenticated": False})
+        self.db.read.assert_not_called()
+
+    def test_legacy_stored_user_gets_email_fallback(self):
+        store = Store("postgresql://example@ep-test.us-east-2.aws.neon.tech/paper?sslmode=require")
+        conn = Mock()
+        conn.execute.return_value.fetchone.return_value = ("{}", "alice@example.com")
+        user = uuid4()
+        with patch.object(store, "connect", return_value=nullcontext(conn)):
+            state, profile = store.read(user)
+        self.assertEqual(state, {})
+        self.assertEqual(profile, dict(id=user, display_name="alice", email="alice@example.com",
+                                       photo_url=None))
+        self.assertEqual(conn.execute.call_args.args[1], (user,))
 
     def test_delayed_delivery_uses_original_tick_and_skips_stale(self):
         with patch("app.main.time.time", return_value=RECOVERY + 850), patch("app.main.run_tick", return_value=1) as run:

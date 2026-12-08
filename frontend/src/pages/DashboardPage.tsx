@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { api, type Dashboard, type Payload, type Submit } from '../api/paper'
+import { api, ApiError, type Dashboard, type Payload, type Submit } from '../api/paper'
+import { AccountMenu } from '../components/AccountMenu'
 import { Metric } from '../components/Metric'
 import { PositionCard } from '../components/PositionCard'
 import { format } from '../format'
@@ -27,10 +28,16 @@ export function DashboardPage() {
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': account.csrf },
         body: JSON.stringify(payload),
       })
-      if (operation !== 'preview') await load()
+      if (operation === 'logout') setAccount({ authenticated: false })
+      else if (operation !== 'preview') await load()
       return value
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Request failed')
+      if (err instanceof ApiError && err.status === 401) {
+        setAccount({ authenticated: false })
+        setError('Your session has expired. Sign in again to continue.')
+      } else {
+        setError(err instanceof Error ? err.message : 'Request failed')
+      }
       throw err
     } finally {
       setBusy(false)
@@ -42,9 +49,13 @@ export function DashboardPage() {
   }
 
   return <main className="mx-auto grid max-w-6xl gap-5 px-4 py-10 sm:px-8">
-    <header className="mb-2">
-      <h1 className="text-5xl font-bold tracking-tight sm:text-6xl">BTCPilot</h1>
-      <p className="mt-2 text-text/75">BTC/NGN paper trading</p>
+    <header className="mb-2 flex items-start justify-between gap-3">
+      <div className="min-w-0">
+        <h1 className="text-4xl font-bold tracking-tight sm:text-6xl">BTCPilot</h1>
+        <p className="mt-2 text-sm text-text/75 sm:text-base">BTC/NGN paper trading</p>
+      </div>
+      {account?.authenticated &&
+        <AccountMenu profile={account.profile} busy={busy} onSignOut={() => perform('logout', {})} />}
     </header>
     {error && <p role="alert" className="rounded-lg border border-red-400/60 bg-panel p-3 text-red-200">{error}</p>}
     {!account && !error && <p role="status">Loading account…</p>}
@@ -118,7 +129,7 @@ export function DashboardPage() {
         <h2 className="mb-3 text-2xl font-semibold">Archived positions</h2>
         {account.archive.map(slot => <p key={slot.id} className="py-1">{slot.qty} BTC detached · {format(slot.cost)} cost basis · {format(slot.realized)} realized</p>)}
       </section>}
-      <button className="justify-self-start" disabled={busy} onClick={() => perform('logout', {})}>Sign out</button>
+
     </>}
   </main>
 }

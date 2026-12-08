@@ -40,6 +40,21 @@ def json_response(data, status=200):
     return JSONResponse(jsonable_encoder(data, custom_encoder={Decimal: str}), status_code=status)
 
 
+def google_photo_url(value):
+    if not isinstance(value, str) or len(value) > 2048:
+        return None
+    try:
+        url = urlsplit(value)
+    except ValueError:
+        return None
+    if url.scheme == "https" and url.netloc in {
+        "lh3.googleusercontent.com", "lh4.googleusercontent.com",
+        "lh5.googleusercontent.com", "lh6.googleusercontent.com",
+    } and url.path and not url.fragment:
+        return value
+    return None
+
+
 def create_app(config=None, store=None):
     config = load_config(config)
     application = FastAPI(title="BTCPilot", docs_url=None, redoc_url=None, openapi_url=None)
@@ -94,7 +109,7 @@ def create_app(config=None, store=None):
         user = db.identify(session)
         if not user:
             return {"authenticated": False}
-        state, _ = db.read(user)
+        state, profile = db.read(user)
         quote = state.get("last_quote")
         slots = []
         for slot in state["slots"]:
@@ -106,7 +121,7 @@ def create_app(config=None, store=None):
                 "average_buy": slot["buy_value"] / slot["buy_qty"] if slot["buy_qty"] else None,
             })
         return json_response({
-            "authenticated": True, "csrf": pkce(session), "reset_id": uuid4().hex,
+            "authenticated": True, "profile": profile, "csrf": pkce(session), "reset_id": uuid4().hex,
             "consent": state["consent"], "buy": state["buy"], "sell": state["sell"],
             "available": state["cash"] - reserve(state), "reserved": reserve(state), "btc": state["btc"],
             "slots": slots, "archive": state["archive"], "orders": list(state["orders"].values()),
@@ -122,7 +137,7 @@ def create_app(config=None, store=None):
         challenge, state, nonce, verifier = (token() for _ in range(4))
         db.challenge(challenge, state, nonce, verifier)
         query = urlencode(dict(client_id=config["GOOGLE_CLIENT_ID"], redirect_uri=callback,
-                               response_type="code", scope="openid email", state=state,
+                               response_type="code", scope="openid email profile", state=state,
                                nonce=nonce, code_challenge=pkce(verifier), code_challenge_method="S256"))
         return cookie(RedirectResponse("https://accounts.google.com/o/oauth2/v2/auth?" + query, 302),
                       CHALLENGE, challenge, 600)
@@ -157,7 +172,10 @@ def create_app(config=None, store=None):
         if old:
             db.logout(old)
         session = token()
-        db.login(claims["sub"], claims["email"], session)
+        name = claims.get("name")
+        db.login(claims["sub"], claims["email"], session,
+                 display_name=name.strip()[:200] or None if isinstance(name, str) else None,
+                 photo_url=google_photo_url(claims.get("picture")))
         result = cookie(RedirectResponse("/", 303), SESSION, session, 28800)
         return cookie(result, CHALLENGE, "", 0)
 

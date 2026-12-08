@@ -18,7 +18,7 @@ export const config: VercelConfig = {
       { key: 'X-Content-Type-Options', value: 'nosniff' },
       {
         key: 'Content-Security-Policy',
-        value: "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        value: "default-src 'self'; img-src 'self' https://lh3.googleusercontent.com https://lh4.googleusercontent.com https://lh5.googleusercontent.com https://lh6.googleusercontent.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
       },
     ],
   }],
