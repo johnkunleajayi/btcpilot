@@ -1,0 +1,16 @@
+@import "tailwindcss";
+
+@theme {
+  --color-background: #101b21;
+  --color-panel: #17272e;
+  --color-border: #385059;
+  --color-text: #eef5ed;
+  --color-accent: #c5f09f;
+}
+
+@layer base {
+  body { @apply bg-background text-text; }
+  button { @apply cursor-pointer rounded-md bg-accent px-3 py-2 font-semibold text-background disabled:cursor-wait disabled:opacity-60; }
+  input:not([type="checkbox"]) { @apply rounded-md border border-border bg-background px-3 py-2 text-text; }
+  a { @apply text-accent underline underline-offset-4; }
+}

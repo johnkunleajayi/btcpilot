@@ -1,0 +1,12 @@
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+node_modules/
+dist/
+.vercel/
+.env.*
+.npm-cache/
+.build-tmp/
+!backend/.env.example

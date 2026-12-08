@@ -1,0 +1,6 @@
+fastapi>=0.165,<1
+psycopg[binary]>=3.2,<4
+google-auth[requests]>=2.40,<3
+cryptography>=46,<52
+uvicorn>=0.55,<1
+python-dotenv>=1.2,<2

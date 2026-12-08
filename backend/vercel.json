@@ -1,0 +1,13 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "fastapi",
+  "schedules": {
+    "paper-trading": {
+      "schedule": "*/15 * * * *",
+      "timezone": "UTC",
+      "jitter": 15,
+      "path": "/internal/scheduled",
+      "requestMethod": "POST"
+    }
+  }
+}

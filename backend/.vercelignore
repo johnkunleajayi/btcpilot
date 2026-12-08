@@ -1,0 +1,5 @@
+tests/
+requirements-test.txt
+.venv/
+.env
+.env.*
