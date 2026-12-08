@@ -136,11 +136,11 @@ def create_app(config=None, store=None):
             qty, sell_target = target(slot) if live_mode else sell_terms(slot)
             slots.append({
                 **slot, "sell_target": sell_target,
-                "estimated": qty * quote["bid"] * (1 - FEE) - slot["cost"]
+                "estimated": qty * quote["bid"] * (1 if live_mode else 1 - FEE) - slot["cost"]
                 if quote and slot["qty"] else None,
                 "average_buy": slot["buy_value"] / slot["buy_qty"] if slot["buy_qty"] else None,
             })
-        reserved = (sum((o["remaining"] * o["limit"] * (1 + FEE)
+        reserved = (sum((o["remaining"] * o["limit"]
                          for o in pending(state) if o["side"] == "buy"), Decimal(0))
                     if live_mode else reserve(state))
         orders = list(state["orders"].values())

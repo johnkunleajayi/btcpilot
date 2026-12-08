@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation
 from cryptography.exceptions import InvalidTag
 
 from ..store import decode, record
-from .engine import D, FEE, amount
+from .engine import D, amount
 from .live import fresh_state, history_candidates, live_reset, pending, plan_order, reconcile, target, update_wallet
 from .quidax import Quidax, QuidaxConnectionError
 
@@ -103,7 +103,7 @@ class LiveService:
                 if not qty:
                     raise ValueError("No sellable BTC in this position")
                 if operation == "preview":
-                    profit = qty * price * (1 - FEE) - slot["cost"]
+                    profit = qty * price - slot["cost"]
                     return dict(slot=slot["id"], holding=slot["holding"], qty=qty, target=price,
                                 profit=profit, percent=100 * profit / slot["cost"])
                 if any(o["slot"] == slot["id"] for o in pending(state)):

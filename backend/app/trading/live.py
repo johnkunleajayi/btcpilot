@@ -37,13 +37,17 @@ def live_reset(state, total, request_id):
     reset(state, total, request_id)
 
 
+def sell_quantity(btc):
+    return (btc / (1 + FEE)).quantize(LOT, rounding=ROUND_DOWN)
+
+
 def target(slot):
-    qty = slot["qty"].quantize(LOT, rounding=ROUND_DOWN)
+    qty = sell_quantity(slot["qty"])
     if not qty:
         return qty, None
     if slot["target"] is not None:
         return qty, slot["target"]
-    return qty, (slot["cost"] * D("1.02") / (qty * (1 - FEE))).quantize(D(1), rounding=ROUND_UP)
+    return qty, (slot["cost"] * D("1.02") / qty).quantize(D(1), rounding=ROUND_UP)
 
 
 def plan_order(state, candles, quote, tick):
@@ -52,16 +56,17 @@ def plan_order(state, candles, quote, tick):
         return None
     busy_slots = {order["slot"] for order in open_orders}
     wallet = state["wallet"]
-    reserved_btc = sum((o["remaining"] for o in open_orders if o["side"] == "sell"), D(0))
-    reserved_ngn = sum((o["remaining"] * o["limit"] * (1 + FEE)
-                        for o in open_orders if o["side"] == "buy"), D(0))
+    reserved_btc = sum((o["remaining"] * (1 + FEE)
+                        for o in open_orders if o["side"] == "sell"), D(0))
+    reserved_ngn = sum((o["remaining"] * o["limit"]                        for o in open_orders if o["side"] == "buy"), D(0))
     if state["sell"]:
         for slot in state["slots"]:
             if slot["id"] in busy_slots:
                 continue
             qty, limit = target(slot)
             if (limit is not None and quote["bid"] >= limit and quote["bid_qty"] >= qty
-                    and qty * limit >= MINIMUM and qty <= available(wallet, "btc") - reserved_btc):
+                    and qty * limit >= MINIMUM
+                    and qty * (1 + FEE) <= available(wallet, "btc") - reserved_btc):
                 return create_intent(state, slot, "sell", limit, qty, tick)
     if not state["buy"]:
         return None
@@ -73,7 +78,7 @@ def plan_order(state, candles, quote, tick):
         if slot["qty"] or slot["id"] in busy_slots:
             continue
         funded = min(slot["budget"], state["cash"] - reserved_ngn)
-        qty = min(funded / (limit * (1 + FEE)), quote["ask_qty"]).quantize(LOT, rounding=ROUND_DOWN)
+        qty = min(funded / limit, quote["ask_qty"]).quantize(LOT, rounding=ROUND_DOWN)
         if qty * limit >= MINIMUM:
             return create_intent(state, slot, "buy", limit, qty, tick, event)
     return None
@@ -120,7 +125,7 @@ def units(value, currency):
 
 
 def reconcile(state, order, data):
-    """Apply only identified, fee-attributed fills. Commit all validated changes together."""
+    """Book order-linked fills using the fixed BTC fee model."""
     if (market_id(data) != "btcngn" or data.get("side") != order["side"]
             or identifier(data.get("id")) != order["exchange_id"]):
         raise QuidaxConnectionError("Quidax order does not match its internal intent")
@@ -146,39 +151,34 @@ def reconcile(state, order, data):
         qty = units(trade.get("volume"), "btc")
         gross = units(trade.get("total"), "ngn")
         price = units(trade.get("price"), "ngn")
-        fee_data = trade.get("fee")
-        expected_currency = {"btc", "ngn"} if order["side"] == "buy" else {"ngn"}
-        currency = str(fee_data.get("unit", "")).lower() if isinstance(fee_data, dict) else ""
-        if currency not in expected_currency:
-            raise QuidaxConnectionError("Quidax did not provide an attributable supported fill fee")
-        fee = units(fee_data, currency)
         if not qty or not gross or not price:
             raise QuidaxConnectionError("Quidax returned invalid fill totals")
-        fill = dict(qty=qty, price=price, fee=fee, currency=currency, gross=gross)
+        fill = dict(qty=qty, price=price, gross=gross)
         total += qty
-        if key in fills:
-            if fills[key] != fill:
+        if previous := fills.get(key):
+            if any(previous.get(field) != value for field, value in fill.items()):
                 raise QuidaxConnectionError("Quidax changed a recorded fill")
             continue
+        fee = qty * FEE
+        fill.update(fee=fee, currency="btc", fee_source="modeled")
         if order["side"] == "buy":
-            net_qty = qty - fee if currency == "btc" else qty
-            cost = gross + fee if currency == "ngn" else gross
-            if price > order["limit"] or net_qty <= 0 or updated["cost"] + cost > updated["budget"]:
+            net_qty = qty - fee
+            if price > order["limit"] or updated["cost"] + gross > updated["budget"]:
                 raise QuidaxConnectionError("Quidax purchase exceeded the reserved budget or price")
             updated["qty"] += net_qty
-            updated["cost"] += cost
+            updated["cost"] += gross
             updated["buy_value"] += gross
             updated["buy_qty"] += qty
-            updated["buy_fee"] += fee if currency == "btc" else D(0)
-            updated["buy_fee_ngn"] = updated.get("buy_fee_ngn", D(0)) + (fee if currency == "ngn" else D(0))
+            updated["buy_fee"] += fee
             updated["holding"] = order["id"]
         else:
-            if price < order["limit"] or qty > updated["qty"] or fee >= gross:
+            debit = qty + fee
+            if price < order["limit"] or debit > updated["qty"]:
                 raise QuidaxConnectionError("Quidax sale exceeded the managed position or price limit")
-            cost = updated["cost"] * qty / updated["qty"]
-            updated["qty"] -= qty
+            cost = updated["cost"] * debit / updated["qty"]
+            updated["qty"] -= debit
             updated["cost"] -= cost
-            updated["realized"] += gross - fee - cost
+            updated["realized"] += gross - cost
         fills[key] = fill
 
     if total != executed or not set(order["fills"]).issubset(seen) or (status == "done" and not executed):
@@ -191,7 +191,7 @@ def reconcile(state, order, data):
     order.update(fills=fills, remaining=order["qty"] - executed, wallet_after=after, wallet_delta=delta,
                  status=("filled" if status == "done" else "cancelled") if status in FINAL else
                         ("partial" if executed else "submitted"))
-    if order["side"] == "sell" and status in FINAL and slot["qty"] < LOT:
+    if order["side"] == "sell" and status in FINAL and not sell_quantity(slot["qty"]):
         if slot["qty"]:
             order["detached_dust"] = {"qty": slot["qty"], "cost": slot["cost"]}
             slot["realized"] -= slot["cost"]

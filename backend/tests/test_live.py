@@ -140,7 +140,7 @@ class LiveTests(TestCase):
         self.assertEqual(state["slots"][0]["cost"], D(2190))
         state.update(buy=False, sell=True)
         qty, limit = target(state["slots"][0])
-        self.assertGreaterEqual(qty * limit * D("0.999"), D(2190) * D("1.02"))
+        self.assertGreaterEqual(qty * limit, D(2190) * D("1.02"))
         self.client.quote.return_value = dict(bid=limit, bid_qty=D(1), ask=limit + 1, ask_qty=D(1))
         self.client.submit.return_value = "sell-123"
         with patch("app.trading.live_service.time.time", return_value=TICK + 900):
@@ -161,7 +161,7 @@ class LiveTests(TestCase):
         next_order = plan_order(state, candles, quote, TICK + 14400)
         self.assertEqual(state["orders"][next_order]["slot"], state["slots"][0]["id"])
 
-    def test_missing_fee_stays_unresolved_despite_unrelated_wallet_increase(self):
+    def test_missing_order_linked_fills_stays_unresolved_despite_wallet_increase(self):
         state = self.state()
         state["buy"] = True
         order = state["orders"][plan_order(state, self.candles, self.quote, TICK)]
@@ -170,11 +170,102 @@ class LiveTests(TestCase):
         changed["btc"]["balance"] += 1
         update_wallet(state, changed, TICK)
         data = buy_fill("buy-123")
-        data["trades"][0].pop("fee")
-        with self.assertRaisesRegex(QuidaxConnectionError, "attributable"):
+        del data["trades"]
+        with self.assertRaisesRegex(QuidaxConnectionError, "fills are unavailable"):
             reconcile(state, order, data)
         self.assertEqual(state["slots"][0]["qty"], 0)
         self.assertIn(order, pending(state))
+
+    def test_documented_empty_cancel_releases_only_the_order_reservation(self):
+        # Adapt the official order.cancelled example's amount/unit shape to BTC/NGN.
+        state = self.state()
+        state["buy"] = True
+        order = state["orders"][plan_order(state, self.candles, self.quote, TICK)]
+        order.update(exchange_id="cancel-123", status="submitted")
+        reconcile(state, order, {
+            "id": "cancel-123", "market": {"id": "btcngn"}, "side": "buy",
+            "status": "cancel", "executed_volume": leg("BTC", "0.0"), "trades": [],
+        })
+        self.assertEqual(order["status"], "cancelled")
+        self.assertEqual(order["fills"], {})
+        self.assertFalse(pending(state))
+        self.assertEqual(state["slots"][0]["qty"], 0)
+
+    def test_completion_without_a_fee_keeps_an_accounted_partial_fill_unchanged(self):
+        # The published order.done example exposes fill totals but no fee.
+        state = self.state()
+        state["buy"] = True
+        order = state["orders"][plan_order(state, self.candles, self.quote, TICK)]
+        order.update(exchange_id="buy-123", status="submitted")
+        # Explicit zero in this synthetic partial fixture is distinct from missing.
+        partial = buy_fill("buy-123", status="partial_active", qty="0.00003", fee="0")
+        reconcile(state, order, partial)
+        later = buy_fill("buy-123", qty="0.00003")["trades"][0]
+        later["id"] = "second-fill"
+        del later["fee"]
+        completed = {**partial, "status": "done", "executed_volume": leg("BTC", "0.00006"),
+                     "trades": [*partial["trades"], later]}
+        reconcile(state, order, completed)
+        self.assertEqual(order["status"], "filled")
+        self.assertEqual(order["remaining"], D(0))
+        self.assertEqual(state["slots"][0]["qty"], D("0.00005994"))
+
+    def test_fixed_btc_fees_track_partial_buy_and_sell_at_net_target(self):
+        state = self.state()
+        state["buy"] = True
+        order = state["orders"][plan_order(state, self.candles, self.quote, TICK)]
+        order.update(exchange_id="buy-123", status="submitted")
+        partial = buy_fill("buy-123", status="partial_active", qty="0.00003")
+        del partial["trades"][0]["fee"]
+        reconcile(state, order, partial)
+        reconcile(state, order, partial)
+        slot = state["slots"][0]
+        self.assertEqual(slot["qty"], D("0.00002997"))
+        self.assertEqual(slot["buy_fee"], D("0.00000003"))
+        self.assertEqual(order["fills"]["buy-fill"]["fee_source"], "modeled")
+        reconcile(state, order, {**partial, "status": "partially_filled_before_cancelled"})
+        state.update(buy=False, sell=True)
+        qty, limit = target(slot)
+        quote = dict(bid=limit, bid_qty=D(1), ask=limit + 1, ask_qty=D(1))
+        self.assertIsNone(plan_order(state, [], {**quote, "bid": limit - 1}, TICK + 900))
+        wallet = deepcopy(WALLET)
+        wallet["btc"]["balance"] = qty
+        update_wallet(state, wallet, TICK + 900)
+        self.assertIsNone(plan_order(state, [], quote, TICK + 900))
+        update_wallet(state, WALLET, TICK + 900)
+        sell = state["orders"][plan_order(state, [], quote, TICK + 900)]
+        sell.update(exchange_id="sell-123", status="submitted")
+        half = qty / 2
+        fill = dict(id="sell-fill", market={"id": "btcngn"}, volume=leg("BTC", half),
+                    price=leg("NGN", limit), total=leg("NGN", half * limit))
+        partial = dict(id="sell-123", market={"id": "btcngn"}, side="sell",
+                       status="partial_active", executed_volume=leg("BTC", half), trades=[fill])
+        reconcile(state, sell, partial)
+        reconcile(state, sell, partial)
+        self.assertEqual(slot["qty"], D("0.00001996"))
+        self.assertEqual(sell["remaining"], half)
+        reconcile(state, sell, {**partial, "status": "done", "executed_volume": leg("BTC", qty),
+                                "trades": [fill, {**fill, "id": "sell-fill-2"}]})
+        self.assertEqual(sell["fills"]["sell-fill"]["fee"], half * D("0.001"))
+        self.assertEqual(sell["fills"]["sell-fill"]["currency"], "btc")
+        self.assertAlmostEqual(slot["realized"], qty * limit - D(2190), places=18)
+        self.assertGreaterEqual(qty * limit - D(2190), D(2190) * D("0.02"))
+        self.assertEqual(slot["qty"], 0)
+
+    def test_fixed_fee_does_not_depend_on_reported_currency_or_amount(self):
+        state = self.state()
+        state["buy"] = True
+        order = state["orders"][plan_order(state, self.candles, self.quote, TICK)]
+        order.update(exchange_id="buy-123", status="submitted")
+        payload = buy_fill("buy-123", status="partial_active", qty="0.00003", fee="0")
+        payload["trades"][0]["fee"] = leg("USDT", "0.01")
+        reconcile(state, order, payload)
+        payload["trades"][0]["fee"] = leg("BTC", "0")
+        reconcile(state, order, payload)
+        del payload["trades"][0]["fee"]
+        reconcile(state, order, payload)
+        self.assertEqual(order["fills"]["buy-fill"]["fee"], D("0.00000003"))
+        self.assertEqual(order["fills"]["buy-fill"]["fee_source"], "modeled")
 
     def test_reset_preserves_wallet_and_blocks_pending(self):
         state = self.state()
