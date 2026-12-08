@@ -6,6 +6,7 @@ export type Slot = {
   cost: string
   realized: string
   buy_fee: string
+  buy_fee_ngn?: string
   sell_target: string | null
   estimated: string | null
   average_buy: string | null
@@ -14,7 +15,7 @@ export type Slot = {
 type Fill = { qty: string; price: string; fee: string; currency: string }
 type Order = {
   id: string; side: 'buy' | 'sell'; qty: string; status: string; limit: string
-  exchange_id: string; remaining: string; fills: Record<string, Fill>
+  exchange_id: string | null; remaining: string; fills: Record<string, Fill>
 }
 
 export type Profile = {
@@ -38,9 +39,17 @@ type Account = {
   consent: boolean
   buy: boolean
   sell: boolean
-  available: string
+  available: string | null
   reserved: string
-  btc: string
+  btc: string | null
+  live?: boolean
+  connection?: 'connected' | 'disconnected' | 'error'
+  connected?: boolean
+  live_error?: string | null
+  wallet_at?: number | null
+  wallet_ngn?: string | null
+  can_connect?: boolean
+  execution_enabled?: boolean
   slots: Slot[]
   archive: Pick<Slot, 'id' | 'qty' | 'cost' | 'realized'>[]
   orders: Order[]

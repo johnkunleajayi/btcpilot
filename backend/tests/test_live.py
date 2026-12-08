@@ -1,0 +1,234 @@
+import base64
+from contextlib import contextmanager
+from copy import deepcopy
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+
+from app.main import create_app
+from app.security import CredentialVault, pkce
+from app.trading.engine import D
+from app.trading.live import fresh_state, live_reset, pending, plan_order, reconcile, target, update_wallet
+from app.trading.live_service import LiveService
+from app.trading.quidax import Quidax, QuidaxConnectionError
+from app.trading.scheduler import synthetic_market
+
+TICK = 4500
+WALLET = {"ngn": {"balance": D(20000), "locked": D(0)},
+          "btc": {"balance": D("1.0"), "locked": D(0)}}
+
+
+class MemoryLiveService(LiveService):
+    """Test transaction commits and account isolation without opening Neon."""
+    def __init__(self, client, enabled=True):
+        super().__init__(Mock(), CredentialVault(base64.b64encode(bytes(32)).decode()),
+                         enabled, client_factory=lambda _: client)
+        self.rows = {}
+
+    @contextmanager
+    def edit(self, user):
+        row = deepcopy(self.rows.get(user, dict(state=fresh_state(), owner=None,
+                                                encrypted=None, tick=None)))
+        yield row
+        self.rows[user] = row
+
+
+def leg(unit, amount):
+    return {"unit": unit, "amount": str(amount)}
+
+
+def buy_fill(order_id, *, status="done", qty="0.00006", fee="0.00000006"):
+    return dict(id=order_id, market={"id": "btcngn"}, side="buy", status=status,
+                executed_volume=leg("BTC", qty), trades=[dict(
+                    id="buy-fill", market={"id": "btcngn"}, volume=leg("BTC", qty),
+                    price=leg("NGN", 73000000), total=leg("NGN", D(qty) * 73000000),
+                    fee=leg("BTC", fee))])
+
+
+class LiveTests(TestCase):
+    def setUp(self):
+        self.user = uuid4()
+        self.client = Mock()
+        self.candles, self.quote = synthetic_market(TICK, TICK)
+        self.client.snapshot.return_value = ("quidax-account", WALLET)
+        self.client.candles.return_value = self.candles
+        self.client.quote.return_value = self.quote
+        self.service = MemoryLiveService(self.client)
+        self.service.credential(self.user, "connect", "mock-key")
+        self.service.action(self.user, "reset", SimpleNamespace(allocation="15000.01", reset_id="one"))
+
+    def enable(self, side, enabled=True):
+        self.service.action(self.user, side, SimpleNamespace(enable=enabled))
+
+    def state(self):
+        return self.service.rows[self.user]["state"]
+
+    def test_credentials_are_encrypted_and_actions_are_user_local(self):
+        other = uuid4()
+        self.client.snapshot.return_value = ("other-quidax-account", WALLET)
+        self.service.credential(other, "connect", "another-key")
+        encrypted = self.service.rows[self.user]["encrypted"]
+        self.assertNotIn(b"mock-key", encrypted)
+        self.assertEqual(self.service.vault.open(self.user, encrypted), "mock-key")
+        self.assertFalse(self.state()["buy"])
+        self.assertFalse(self.state()["sell"])
+        self.enable("buy")
+        self.enable("sell")
+        self.enable("buy", False)
+        self.assertTrue(self.state()["sell"])
+        self.assertFalse(self.service.rows[other]["state"]["sell"])
+        self.assertEqual([s["budget"] for s in self.state()["slots"]],
+                         [D("5000.01"), D(5000), D(5000)])
+        self.service.credential(self.user, "disconnect", "")
+        self.assertIsNone(self.service.rows[self.user]["encrypted"])
+        self.assertEqual(self.service.vault.open(other, self.service.rows[other]["encrypted"]),
+                         "another-key")
+
+    @patch("app.trading.live_service.time.time", return_value=TICK)
+    def test_disabled_execution_cannot_start_or_submit(self, _time):
+        self.service.enabled = False
+        with self.assertRaisesRegex(ValueError, "enabled"):
+            self.enable("buy")
+        self.service.run_account(self.user, TICK)
+        self.client.submit.assert_not_called()
+
+    def test_intent_commits_before_submit_and_timeout_never_repeats(self):
+        self.enable("buy")
+
+        def lost_response(order):
+            self.assertEqual(self.state()["orders"][order["id"]]["status"], "unknown")
+            self.assertEqual(order["wallet_before"], WALLET)
+            raise QuidaxConnectionError("timeout")
+
+        self.client.submit.side_effect = lost_response
+        self.client.history.side_effect = lambda: {
+            "manual-order": {"market": {"id": "btcngn"}, "side": "buy",
+                             "created_at": "1970-01-01T01:15:30Z",
+                             "origin_volume": leg("BTC", pending(self.state())[0]["qty"]),
+                             "price": leg("NGN", pending(self.state())[0]["limit"])},
+        }
+        with patch("app.trading.live_service.time.time", return_value=TICK):
+            self.assertEqual(self.service.run_account(self.user, TICK), 1)
+            self.assertEqual(self.service.run_account(self.user, TICK), 0)
+        with patch("app.trading.live_service.time.time", return_value=TICK + 900):
+            self.service.run_account(self.user, TICK + 900)
+        self.client.submit.assert_called_once()
+        order = pending(self.state())[0]
+        self.assertIsNone(order["exchange_id"])
+        self.assertEqual(order["history_candidates"], 1)
+        self.assertFalse(self.state()["slots"][0]["qty"])
+
+    def test_automated_buy_partial_fill_fee_sale_and_recycled_position(self):
+        self.enable("buy")
+        self.client.submit.return_value = "buy-123"
+        with patch("app.trading.live_service.time.time", return_value=TICK):
+            self.service.run_account(self.user, TICK)
+        state = self.state()
+        order = pending(state)[0]
+        partial = buy_fill("buy-123", status="partial_active", qty="0.00003", fee="0.00000003")
+        reconcile(state, order, partial)
+        reconcile(state, order, partial)
+        self.assertEqual(order["status"], "partial")
+        self.assertEqual(state["slots"][0]["qty"], D("0.00002997"))
+        terminal = buy_fill("buy-123", status="partially_filled_before_cancelled",
+                            qty="0.00003", fee="0.00000003")
+        reconcile(state, order, terminal)
+        self.assertFalse(pending(state))
+        self.assertEqual(state["slots"][0]["cost"], D(2190))
+        state.update(buy=False, sell=True)
+        qty, limit = target(state["slots"][0])
+        self.assertGreaterEqual(qty * limit * D("0.999"), D(2190) * D("1.02"))
+        self.client.quote.return_value = dict(bid=limit, bid_qty=D(1), ask=limit + 1, ask_qty=D(1))
+        self.client.submit.return_value = "sell-123"
+        with patch("app.trading.live_service.time.time", return_value=TICK + 900):
+            self.service.run_account(self.user, TICK + 900)
+        state = self.state()
+        sale = pending(state)[0]
+        self.assertEqual(sale["qty"], D("0.00002"))
+        gross = qty * limit
+        reconcile(state, sale, dict(id="sell-123", market={"id": "btcngn"}, side="sell",
+                    status="done", executed_volume=leg("BTC", qty), trades=[dict(
+                        id="sell-fill", market={"id": "btcngn"}, volume=leg("BTC", qty),
+                        price=leg("NGN", limit), total=leg("NGN", gross),
+                        fee=leg("NGN", gross * D("0.001")))]))
+        self.assertEqual(state["slots"][0]["qty"], 0)
+        self.assertGreaterEqual(state["slots"][0]["realized"], D("43.80"))
+        state.update(buy=True, sell=False)
+        candles, quote = synthetic_market(TICK + 14400, TICK + 14400)
+        next_order = plan_order(state, candles, quote, TICK + 14400)
+        self.assertEqual(state["orders"][next_order]["slot"], state["slots"][0]["id"])
+
+    def test_missing_fee_stays_unresolved_despite_unrelated_wallet_increase(self):
+        state = self.state()
+        state["buy"] = True
+        order = state["orders"][plan_order(state, self.candles, self.quote, TICK)]
+        order["exchange_id"] = "buy-123"
+        changed = deepcopy(WALLET)
+        changed["btc"]["balance"] += 1
+        update_wallet(state, changed, TICK)
+        data = buy_fill("buy-123")
+        data["trades"][0].pop("fee")
+        with self.assertRaisesRegex(QuidaxConnectionError, "attributable"):
+            reconcile(state, order, data)
+        self.assertEqual(state["slots"][0]["qty"], 0)
+        self.assertIn(order, pending(state))
+
+    def test_reset_preserves_wallet_and_blocks_pending(self):
+        state = self.state()
+        state["buy"] = True
+        key = plan_order(state, self.candles, self.quote, TICK)
+        with self.assertRaisesRegex(ValueError, "reconciled"):
+            live_reset(state, D(15000), "two")
+        state["orders"][key]["status"] = "cancelled"
+        live_reset(state, D(15000), "two")
+        self.assertEqual(state["wallet"], WALLET)
+        self.assertEqual(len(state["archive"]), 3)
+
+    @patch("app.trading.quidax.requests.post")
+    def test_quidax_submission_is_a_single_limit_request(self, post):
+        post.return_value = Mock(status_code=200, **{"json.return_value": {
+            "status": "success", "data": {"id": "qdx-order"},
+        }})
+        self.assertEqual(Quidax("mock-key").submit(dict(
+            side="buy", limit=D(70000000), qty=D("0.00006"))), "qdx-order")
+        self.assertEqual(post.call_args.kwargs["json"], dict(
+            market="btcngn", side="buy", ord_type="limit", price="70000000", volume="0.00006"))
+        post.assert_called_once()
+
+    def test_live_authentication_csrf_and_schedule_wiring(self):
+        db = Mock()
+        db.identify.return_value = self.user
+        db.limited.return_value = False
+        application = create_app(dict(CRON_SECRET="x" * 32, QUIDAX_LIVE_ENABLED="false",
+                                      QUIDAX_VAULT_KEY=base64.b64encode(bytes(32)).decode()), db)
+        browser = TestClient(application)
+        self.assertEqual(browser.get("/api/dashboard?mode=live").json(), {"authenticated": False})
+        state = fresh_state()
+        update_wallet(state, WALLET, TICK)
+        db.read.return_value = (fresh_state(), {"id": self.user})
+        payload = {"api_key": "mock-key"}
+        self.assertEqual(browser.post("/api/live/credential/connect", json=payload).status_code, 401)
+        browser.cookies.set("pilot_session", "session")
+        with patch("app.main.LiveService.get", return_value=(True, state)) as lookup:
+            response = browser.get(f"/api/dashboard?mode=live&user_id={uuid4()}")
+            self.assertEqual(response.json()["available"], "20000")
+            self.assertEqual(response.json()["connection"], "connected")
+            self.assertNotIn("wallet", response.json())
+            lookup.assert_called_once_with(self.user)
+        self.assertEqual(browser.post("/api/live/credential/connect", json=payload).status_code, 403)
+        with patch("app.main.LiveService.credential") as connect:
+            response = browser.post("/api/live/credential/connect", json=payload,
+                                    headers={"x-csrf-token": pkce("session")})
+            self.assertEqual(response.json(), {"ok": True})
+            connect.assert_called_once_with(self.user, "connect", "mock-key")
+        with patch("app.main.time.time", return_value=TICK), patch("app.main.run_tick", return_value=1), \
+                patch("app.main.LiveService.run_tick", return_value=2) as live_tick:
+            response = browser.post("/internal/scheduled", headers={
+                "Authorization": "Bearer " + "x" * 32,
+                "ce-vssscheduledat": "1970-01-01T01:15:00Z",
+            })
+            self.assertEqual(response.json(), dict(tick=TICK, users_processed=1, live_users_processed=2))
+            live_tick.assert_called_once_with(TICK)

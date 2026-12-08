@@ -132,3 +132,29 @@ test('clears the authenticated profile when the server reports an expired sessio
   expect(screen.getByRole('alert').textContent).toContain('Your session has expired')
   expect(screen.queryByRole('button', { name: 'Account menu' })).toBeNull()
 })
+
+test('Live mode displays provider balances and sends Live controls to their own route', async () => {
+  const liveAccount = { ...account, buy: false, sell: false, live: true,
+    available: '123456.78', btc: '0.00321', connection: 'connected',
+    connected: true, can_connect: true, execution_enabled: true, wallet_at: 1796731563 }
+  const fetchMock = vi.fn(async (url: string, options?: RequestInit) => {
+    if (url.endsWith('dashboard?mode=live')) return Response.json(liveAccount)
+    if (url.endsWith('/dashboard')) return Response.json(account)
+    if (url.endsWith('/live/action/buy')) liveAccount.buy = JSON.parse(String(options?.body)).enable
+    return Response.json({ ok: true })
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  render(<DashboardPage />)
+  await screen.findByRole('heading', { name: 'Paper wallet' })
+  fireEvent.click(screen.getByRole('button', { name: 'Live' }))
+  await screen.findByRole('heading', { name: 'Quidax wallet' })
+  expect(screen.getByText('0.00321')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Start Buy' }))
+  await screen.findByRole('button', { name: 'Stop Buy' })
+  expect(fetchMock).toHaveBeenCalledWith('/api/live/action/buy', expect.objectContaining({
+    body: '{"enable":true}',
+  }))
+  fireEvent.click(screen.getByRole('button', { name: 'Paper' }))
+  await screen.findByRole('heading', { name: 'Paper wallet' })
+  expect(screen.queryByText('0.00321')).toBeNull()
+})

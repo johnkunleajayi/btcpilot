@@ -9,6 +9,8 @@ import requests
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, RedirectResponse
+from psycopg.errors import UniqueViolation
+from starlette.concurrency import run_in_threadpool
 from google.auth.exceptions import GoogleAuthError
 from google.auth.transport.requests import Request as GoogleRequest
 from google.oauth2.id_token import verify_oauth2_token
@@ -17,7 +19,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from .config import load_config
 from .trading.engine import FEE, PENDING, amount, audit, cancel, override, reconcile_paper, reserve, reset, sell_terms
 from .trading.scheduler import fixture, run_tick, synthetic_market
-from .security import equal, pkce, token
+from .security import CredentialVault, equal, pkce, token
+from .trading.live import fresh_state, pending, target
+from .trading.live_service import LiveService
+from .trading.quidax import QuidaxConnectionError
 from .store import Store
 
 SESSION = "pilot_session"
@@ -70,9 +75,13 @@ def create_app(config=None, store=None):
         raise ValueError("CRON_SECRET must have at least 32 characters")
     db = store or (Store(config["DATABASE_URL"]) if config["DATABASE_URL"] else None)
 
+    vault = CredentialVault(config["QUIDAX_VAULT_KEY"]) if config["QUIDAX_VAULT_KEY"] else None
+    live = LiveService(db, vault, config["QUIDAX_LIVE_ENABLED"] == "true")
+
     @application.middleware("http")
     async def headers(request, call_next):
-        if request.url.path.startswith("/api/action/") and len(await request.body()) > 8192:
+        if (request.url.path.startswith(("/api/action/", "/api/live/"))
+                and request.method == "POST" and len(await request.body()) > 8192):
             response = JSONResponse({"detail": "Request is too large"}, status_code=413)
         else:
             response = await call_next(request)
@@ -101,7 +110,7 @@ def create_app(config=None, store=None):
         return subject, session
 
     @application.get("/api/dashboard")
-    def dashboard(request: Request):
+    def dashboard(request: Request, mode: str = "paper"):
         session = request.cookies.get(SESSION, "")
         if not session:
             return {"authenticated": False}
@@ -110,21 +119,43 @@ def create_app(config=None, store=None):
         if not user:
             return {"authenticated": False}
         state, profile = db.read(user)
+        metadata = {}
+        live_mode = mode == "live"
+        if live_mode:
+            connected, state = live.get(user) if vault else (False, fresh_state())
+            metadata = {
+                "live": True, "connection": ("error" if state["error"] else
+                                             "connected" if connected else "disconnected"),
+                "connected": connected, "wallet_at": state["wallet_at"], "live_error": state["error"],
+                "wallet_ngn": state["wallet"]["ngn"]["balance"] if state["wallet"] else None,
+                "can_connect": vault is not None, "execution_enabled": live.enabled,
+            }
         quote = state.get("last_quote")
         slots = []
         for slot in state["slots"]:
-            qty, target = sell_terms(slot)
+            qty, sell_target = target(slot) if live_mode else sell_terms(slot)
             slots.append({
-                **slot, "sell_target": target,
+                **slot, "sell_target": sell_target,
                 "estimated": qty * quote["bid"] * (1 - FEE) - slot["cost"]
                 if quote and slot["qty"] else None,
                 "average_buy": slot["buy_value"] / slot["buy_qty"] if slot["buy_qty"] else None,
             })
+        reserved = (sum((o["remaining"] * o["limit"] * (1 + FEE)
+                         for o in pending(state) if o["side"] == "buy"), Decimal(0))
+                    if live_mode else reserve(state))
+        orders = list(state["orders"].values())
+        if live_mode:
+            orders = [{key: order[key] for key in (
+                "id", "side", "qty", "status", "limit", "exchange_id", "remaining", "fills"
+            )} for order in orders]
         return json_response({
+            **metadata,
             "authenticated": True, "profile": profile, "csrf": pkce(session), "reset_id": uuid4().hex,
             "consent": state["consent"], "buy": state["buy"], "sell": state["sell"],
-            "available": state["cash"] - reserve(state), "reserved": reserve(state), "btc": state["btc"],
-            "slots": slots, "archive": state["archive"], "orders": list(state["orders"].values()),
+            "available": (None if state["wallet"] is None else max(Decimal(0), state["cash"] - reserved))
+            if live_mode else state["cash"] - reserved,
+            "reserved": reserved, "btc": None if live_mode and state["wallet"] is None else state["btc"],
+            "slots": slots, "archive": state["archive"], "orders": orders,
         })
 
     @application.get("/api/auth/google")
@@ -232,6 +263,49 @@ def create_app(config=None, store=None):
             raise HTTPException(400, message) from None
         return {"ok": True}
 
+    def authorize_live(request):
+        user, session = signed_in(request)
+        if not equal(request.headers.get("x-csrf-token"), pkce(session)):
+            raise HTTPException(403, "Invalid form token")
+        if db.limited("live:" + str(user), 15):
+            raise HTTPException(429, "Try again in a minute")
+        if vault is None:
+            raise HTTPException(503, "Live account storage is not configured")
+        return user
+
+    @application.post("/api/live/action/{operation}")
+    def live_action(request: Request, operation: str, payload: Action):
+        user = authorize_live(request)
+        if operation == "reset" and not re.fullmatch("[0-9a-f]{32}", payload.reset_id or ""):
+            raise HTTPException(400, "Enter a valid allocation")
+        try:
+            return json_response(live.action(user, operation, payload))
+        except (ValueError, InvalidOperation, QuidaxConnectionError) as exc:
+            detail = "Enter a valid amount" if isinstance(exc, InvalidOperation) else str(exc)
+            raise HTTPException(400, detail) from None
+
+    @application.post("/api/live/credential/{operation}")
+    async def live_credential(request: Request, operation: str):
+        user = await run_in_threadpool(authorize_live, request)
+        if operation not in {"connect", "disconnect"}:
+            raise HTTPException(404)
+        api_key = ""
+        if operation == "connect":
+            try:
+                body = await request.json()
+                api_key = body.get("api_key") if isinstance(body, dict) else None
+                if not isinstance(api_key, str) or not re.fullmatch(r"[A-Za-z0-9._~+/=-]{1,2048}", api_key):
+                    raise ValueError
+            except (ValueError, UnicodeError):
+                raise HTTPException(400, "Enter a valid Quidax API key") from None
+        try:
+            await run_in_threadpool(live.credential, user, operation, api_key)
+        except UniqueViolation:
+            raise HTTPException(409, "This Quidax account is already connected") from None
+        except (ValueError, QuidaxConnectionError) as exc:
+            raise HTTPException(400, str(exc)) from None
+        return {"ok": True}
+
     @application.post("/internal/scheduled")
     def scheduled(request: Request):
         secret = config["CRON_SECRET"]
@@ -260,7 +334,10 @@ def create_app(config=None, store=None):
                 quote = quotes[tick]
             else:
                 candles, quote = synthetic_market(tick, now)
-            return {"tick": tick, "users_processed": run_tick(db, candles, quote, tick, now)}
+            result = {"tick": tick, "users_processed": run_tick(db, candles, quote, tick, now)}
+            if vault:
+                result["live_users_processed"] = live.run_tick(tick)
+            return result
         except (ValueError, OSError, KeyError, InvalidOperation):
             raise HTTPException(503, "Paper market fixture unavailable or invalid") from None
 

@@ -15,7 +15,24 @@ export function DashboardPage() {
   const [agreed, setAgreed] = useState(false)
   const [allocation, setAllocation] = useState('')
 
-  async function load() { setAccount(await api<Dashboard>('dashboard')) }
+  const live = account?.authenticated && account.live === true
+
+  async function load(mode = live ? 'live' : 'paper') {
+    setAccount(await api<Dashboard>(mode === 'live' ? 'dashboard?mode=live' : 'dashboard'))
+  }
+
+  async function changeMode(mode: 'paper' | 'live') {
+    setBusy(true)
+    setError('')
+    try {
+      await load(mode)
+      setAllocation('')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not change trading mode')
+    } finally {
+      setBusy(false)
+    }
+  }
   useEffect(() => { void load().catch((err: Error) => setError(err.message)) }, [])
 
   const submit: Submit = async <T,>(operation: string, payload: Payload) => {
@@ -23,7 +40,10 @@ export function DashboardPage() {
     setBusy(true)
     setError('')
     try {
-      const value = await api<T>('action/' + operation, {
+      const path = operation === 'connect' || operation === 'disconnect'
+        ? 'live/credential/' + operation
+        : (live && operation !== 'logout' ? 'live/action/' : 'action/') + operation
+      const value = await api<T>(path, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': account.csrf },
         body: JSON.stringify(payload),
@@ -52,7 +72,7 @@ export function DashboardPage() {
     <header className="mb-2 flex items-start justify-between gap-3">
       <div className="min-w-0">
         <h1 className="text-4xl font-bold tracking-tight sm:text-6xl">BTCPilot</h1>
-        <p className="mt-2 text-sm text-text/75 sm:text-base">BTC/NGN paper trading</p>
+        <p className="mt-2 text-sm text-text/75 sm:text-base">BTC/NGN {live ? 'live' : 'paper'} trading</p>
       </div>
       {account?.authenticated &&
         <AccountMenu profile={account.profile} busy={busy} onSignOut={() => perform('logout', {})} />}
@@ -64,15 +84,46 @@ export function DashboardPage() {
       <a href="/api/auth/google">Sign in with Google</a>
     </section>}
     {account?.authenticated && <>
+      <div role="group" aria-label="Trading mode" className="flex gap-2">
+        <button disabled={busy} aria-pressed={!live} onClick={() => void changeMode('paper')}>Paper</button>
+        <button disabled={busy} aria-pressed={live} onClick={() => void changeMode('live')}>Live</button>
+      </div>
+      {live && <section className={panel}>
+        <h2 className="mb-3 text-2xl font-semibold">Quidax connection</h2>
+        <p className="mb-3" role="status">
+          {account.connection === 'error' ? 'Connection error' : account.connected ? 'Connected' : 'Disconnected'}
+        </p>
+        {account.live_error && <p className="mb-3 text-sm text-text/75">{account.live_error}</p>}
+        {!account.execution_enabled && <p className="mb-3 text-sm text-text/75">Live order execution is disabled.</p>}
+        {account.can_connect && <form className="flex flex-wrap items-end gap-3" onSubmit={event => {
+          event.preventDefault()
+          const form = event.currentTarget
+          const key = new FormData(form).get('api_key')
+          form.reset()
+          if (typeof key === 'string') perform('connect', { api_key: key.trim() })
+        }}>
+          <label className={label}>Quidax API key
+            <input name="api_key" type="password" autoComplete="off" required maxLength={2048} />
+          </label>
+          <button disabled={busy}>{account.connected ? 'Replace credentials' : 'Connect Quidax'}</button>
+          {account.connected && <>
+            <button type="button" disabled={busy} onClick={() => perform('refresh', {})}>Refresh balances</button>
+            <button type="button" disabled={busy} onClick={() => perform('disconnect', {})}>Disconnect</button>
+          </>}
+        </form>}
+      </section>}
       <section className={panel}>
-        <h2 className="mb-3 text-2xl font-semibold">Paper wallet</h2>
+        <h2 className="mb-3 text-2xl font-semibold">{live ? 'Quidax wallet' : 'Paper wallet'}</h2>
         <dl className="grid gap-3 sm:grid-cols-3">
-          <Metric title="Available">{format(account.available)}</Metric>
+          {live && <Metric title="Quidax NGN balance">{format(account.wallet_ngn ?? null)}</Metric>}
+          <Metric title={live ? 'Available to trade' : 'Available'}>{format(account.available)}</Metric>
           <Metric title="Reserved">{format(account.reserved)}</Metric>
-          <Metric title="BTC">{account.btc}</Metric>
+          <Metric title="BTC">{account.btc ?? '—'}</Metric>
         </dl>
-        <p className="my-4 text-sm text-text/75">Quidax live connection is disabled.</p>
-        {!account.consent && <form className="my-4 grid gap-3" onSubmit={event => {
+        {live ? account.wallet_at && <p className="my-4 text-sm text-text/75">
+          Balances fetched {new Date(account.wallet_at * 1000).toLocaleString()}
+        </p> : <p className="my-4 text-sm text-text/75">Paper trades use simulated balances.</p>}
+        {!live && !account.consent && <form className="my-4 grid gap-3" onSubmit={event => {
           event.preventDefault()
           perform('consent', { agree: agreed })
         }}>
@@ -83,17 +134,18 @@ export function DashboardPage() {
           <button className="justify-self-start" disabled={busy}>Authorize paper trading</button>
         </form>}
         <div className="flex flex-wrap gap-3">
-          <button disabled={busy} onClick={() => perform('buy', { enable: !account.buy })}>
+          <button disabled={busy || (live && !account.buy && !account.execution_enabled)} onClick={() => perform('buy', { enable: !account.buy })}>
             {account.buy ? 'Stop Buy' : 'Start Buy'}
           </button>
-          <button disabled={busy} onClick={() => perform('sell', { enable: !account.sell })}>
+          <button disabled={busy || (live && !account.sell && !account.execution_enabled)} onClick={() => perform('sell', { enable: !account.sell })}>
             {account.sell ? 'Stop Sell' : 'Start Sell'}
           </button>
         </div>
       </section>
       <section className={panel}>
         <h2 className="mb-2 text-2xl font-semibold">Allocation</h2>
-        <p className="mb-4 text-sm text-text/75">Reset reconciles pending paper orders and archives positions. BTC stays in the paper wallet.</p>
+        <p className="mb-4 text-sm text-text/75">{live ? 'Reset archives positions after orders settle. BTC stays in your Quidax wallet.' :
+          'Reset reconciles pending paper orders and archives positions. BTC stays in the paper wallet.'}</p>
         <form className="flex flex-wrap items-end gap-3" onSubmit={event => {
           event.preventDefault()
           perform('reset', { allocation, reset_id: account.reset_id })
@@ -102,7 +154,7 @@ export function DashboardPage() {
             <input type="number" required min="15000" step="0.01" value={allocation}
               onChange={event => setAllocation(event.target.value)} />
           </label>
-          <button disabled={busy}>{account.slots.length ? 'Reset allocation' : 'Set allocation'}</button>
+          <button disabled={busy || (live && !account.connected)}>{account.slots.length ? 'Reset allocation' : 'Set allocation'}</button>
         </form>
       </section>
       <section className={panel}>
@@ -119,11 +171,11 @@ export function DashboardPage() {
           <summary className="cursor-pointer">
             <span className="capitalize">{order.side}</span> {order.qty} BTC · {order.status} · limit {format(order.limit)}
           </summary>
-          <p className="mt-2">{order.exchange_id} · {order.remaining} BTC remaining</p>
+          <p className="mt-2">{order.exchange_id ?? 'Awaiting exchange order ID'} · {order.remaining} BTC remaining</p>
           {Object.entries(order.fills).map(([id, fill]) => <p key={id}>
             {fill.qty} BTC at {format(fill.price)} · fee {fill.fee} {fill.currency}
           </p>)}
-        </details>) : <p>No paper orders yet.</p>}
+        </details>) : <p>{live ? 'No live orders yet.' : 'No paper orders yet.'}</p>}
       </section>
       {account.archive.length > 0 && <section className={panel}>
         <h2 className="mb-3 text-2xl font-semibold">Archived positions</h2>

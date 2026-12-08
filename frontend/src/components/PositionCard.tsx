@@ -16,7 +16,8 @@ export function PositionCard({ slot, index, busy, submit }: {
       <Metric title="Budget">{format(slot.budget)}</Metric>
       <Metric title="Held BTC">{slot.qty}</Metric>
       <Metric title="Average buy">{format(slot.average_buy)}</Metric>
-      <Metric title="Buy fee">{slot.buy_fee} BTC</Metric>
+      <Metric title="Buy fee">{slot.buy_fee} BTC{slot.buy_fee_ngn && Number(slot.buy_fee_ngn) > 0
+        ? ' + ' + format(slot.buy_fee_ngn) : ''}</Metric>
       <Metric title="Cost basis">{format(slot.cost)}</Metric>
       <Metric title="Sell target">{format(slot.sell_target)}</Metric>
       <Metric title="Est. net P&amp;L at last bid">{format(slot.estimated)}</Metric>
