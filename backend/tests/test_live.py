@@ -95,6 +95,24 @@ class LiveTests(TestCase):
         self.service.run_account(self.user, TICK)
         self.client.submit.assert_not_called()
 
+    @patch("app.trading.live_service.time.time", return_value=TICK)
+    def test_live_never_submits_with_missing_depth_or_a_stale_quote(self, _time):
+        self.enable("buy")
+        self.enable("sell")
+        self.client.quote.side_effect = QuidaxConnectionError("Quidax depth is unavailable")
+        self.service.run_account(self.user, TICK)
+        self.client.submit.assert_not_called()
+        self.client.market_ticker.assert_not_called()
+        self.assertIsNone(self.state()["error"])
+        self.assertIn("depth", self.state()["market_error"])
+        later = TICK + 14400
+        self.client.quote.side_effect = None
+        self.client.candles.return_value, quote = synthetic_market(later, later)
+        self.client.quote.return_value = {**quote, "at": later - 61}
+        with patch("app.trading.live_service.time.time", return_value=later):
+            self.service.run_account(self.user, later)
+        self.client.submit.assert_not_called()
+
     def test_intent_commits_before_submit_and_timeout_never_repeats(self):
         self.enable("buy")
 
@@ -141,7 +159,8 @@ class LiveTests(TestCase):
         state.update(buy=False, sell=True)
         qty, limit = target(state["slots"][0])
         self.assertGreaterEqual(qty * limit, D(2190) * D("1.02"))
-        self.client.quote.return_value = dict(bid=limit, bid_qty=D(1), ask=limit + 1, ask_qty=D(1))
+        self.client.quote.return_value = dict(at=TICK + 900, bid=limit, bid_qty=D(1),
+                                            ask=limit + 1, ask_qty=D(1))
         self.client.submit.return_value = "sell-123"
         with patch("app.trading.live_service.time.time", return_value=TICK + 900):
             self.service.run_account(self.user, TICK + 900)

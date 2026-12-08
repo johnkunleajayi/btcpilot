@@ -95,6 +95,51 @@ class MarketTests(TestCase):
         self.assertIsNone(live_response["slots"][1]["sell_target"])
         observer.assert_not_called()
 
+    def test_depth_requires_fresh_two_sided_levels_and_never_reads_ticker(self):
+        client = Quidax()
+        now = 1796758000
+        payload = {"timestamp": (now - 5) * 1000, "bids": [[72, D("0.02")], [71, 1]],
+                   "asks": [[74, D("0.03")], [75, 1]]}
+        with patch("app.trading.quidax.time.time", return_value=now), \
+                patch.object(client, "request", return_value=payload) as request:
+            quote = client.quote()
+            self.assertEqual((quote["bid"], quote["ask"], quote["bid_qty"]), (72, 74, D("0.02")))
+            request.assert_called_once_with("/markets/btcngn/depth")
+            for bad, reason in [
+                ({"timestamp": (now - 61) * 1000}, "stale"),
+                ({"bids": []}, "insufficient depth"),
+                ({"asks": [[70, 1]]}, "crossed"),
+            ]:
+                request.return_value = {**payload, **bad}
+                with self.assertRaisesRegex(QuidaxConnectionError, reason):
+                    client.quote()
+
+    def test_public_candles_use_millisecond_open_close_high_low_and_are_sorted(self):
+        start = 1796757360
+        rows = [
+            [(start + 60) * 1000, "70323580", "70323579", "70323580", "70323579", "0.0012872"],
+            [start * 1000, "70413646", "70413647", "70413647", "70413646", "0.00023499"],
+        ]
+        with patch.object(Quidax, "request", return_value=rows) as request:
+            result = Quidax().candles(start + 60)
+            request.assert_called_once_with("/markets/btcngn/k", params={"period": 1, "limit": 180})
+        self.assertEqual(result, [(start + 60, D(70413647), D(70413646), D(70413647))])
+
+    def test_authenticated_candle_cursor_and_public_fallback(self):
+        tick = 1796757420
+        start = tick - 60
+        client = Quidax("test-market-key")
+        with patch.object(client, "request", side_effect=[
+            [{"id": "trade-1"}], {"k": [[start, 73, 74, 72, 73]]},
+        ]) as request:
+            self.assertEqual(client.candles(tick), [(tick, D(74), D(72), D(73))])
+            self.assertEqual(request.call_args.args[0], "/markets/btcngn/k_with_pending_trades/trade-1")
+        with patch.object(client, "request", side_effect=[
+            QuidaxConnectionError("denied"), [[start * 1000, 73, 73, 74, 72]],
+        ]) as request:
+            self.assertEqual(client.candles(tick), [(tick, D(74), D(72), D(73))])
+            self.assertEqual(request.call_args.args[0], "/markets/btcngn/k")
+
     @patch("app.trading.quidax.requests.get")
     def test_ticker_reads_documented_market_route_with_public_payload(self, get):
         get.return_value = Mock(status_code=200, **{"json.return_value": {

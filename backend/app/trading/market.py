@@ -6,31 +6,32 @@ from .quidax import Quidax, QuidaxConnectionError
 
 
 def observe_market(store, tick, api_key):
-    observation = None
-    evaluated_at = None
+    market = Quidax()
+    market.deadline = time.monotonic() + 8
     try:
-        client = Quidax(api_key or None)
-        client.deadline = time.monotonic() + 8
-        ticker = client.market_ticker()
-        quote = ticker
-        quote_source = "ticker"
-        try:
-            quote = client.quote()
-            quote_source = "book"
-        except QuidaxConnectionError:
-            pass  # A partial public book cannot supply executable depth.
-        observed_at = int(time.time())
-        try:
-            candles = client.candles(tick) if api_key else []
-        except QuidaxConnectionError:
-            candles = []
-        conditions = buy_conditions(candles, tick)
-        if conditions["status"] != "unavailable":
-            evaluated_at = int(time.time())
-        observation = dict(tick=tick, observed_at=observed_at, last=ticker["last"],
-                           bid=quote["bid"], ask=quote["ask"], quote_source=quote_source, **conditions)
+        ticker = market.market_ticker()
     except QuidaxConnectionError:
-        pass  # Retain the prior snapshot and flag the failed attempt.
+        ticker = None
+    try:
+        quote = market.quote()
+        quote_source = "book"
+    except QuidaxConnectionError:
+        quote = ticker
+        quote_source = "ticker" if ticker else None
+    observed_at = int(time.time())
+    try:
+        candle_client = Quidax(api_key) if api_key else market
+        candle_client.deadline = market.deadline
+        candles = candle_client.candles(tick)
+    except QuidaxConnectionError:
+        candles = []
+    conditions = buy_conditions(candles, tick)
+    evaluated_at = int(time.time()) if conditions["status"] != "unavailable" else None
+    observation = None
+    if quote or evaluated_at is not None:
+        observation = dict(tick=tick, observed_at=observed_at, last=ticker["last"] if ticker else None,
+                           bid=quote["bid"] if quote else None, ask=quote["ask"] if quote else None,
+                           quote_source=quote_source, **conditions)
     store.save_market(tick, observation, evaluated_at)
 
 
@@ -50,6 +51,7 @@ def dashboard_market(record, state, *, can_buy, now):
         key: observation.get(key) for key in
         ("last", "bid", "ask", "high", "dip", "rebound", "observed_at", "quote_source")
     } if observation else {}
-    return dict(**prices, freshness=status, condition=conditions, signal=signal,
+    quality = {"book": "depth", "ticker": "indicative"}.get(prices.get("quote_source"), "unavailable")
+    return dict(**prices, freshness=status, quote_quality=quality, condition=conditions, signal=signal,
                 evaluated_at=evaluated_at, next_at=(now // INTERVAL + 1) * INTERVAL)
 

@@ -291,6 +291,15 @@ class WebTests(unittest.TestCase):
             self.assertEqual(response.json()["skipped"], "stale")
             run.assert_not_called()
 
+    def test_market_observation_runs_when_scheduled_trading_cannot_proceed(self):
+        with patch("app.main.time.time", return_value=RECOVERY), \
+                patch("app.main.run_tick", side_effect=ValueError("Paper boundary unavailable")), \
+                patch("app.main.observe_market") as observe:
+            response = self.client.post("/internal/scheduled", headers=schedule_headers())
+        self.assertEqual(response.status_code, 503)
+        observe.assert_called_once()
+        self.assertEqual(observe.call_args.args[:2], (self.db, RECOVERY))
+
     def test_production_store_requires_neon_direct_tls(self):
         Store("postgresql://example@ep-test.us-east-2.aws.neon.tech/paper?sslmode=require")
         for dsn in (

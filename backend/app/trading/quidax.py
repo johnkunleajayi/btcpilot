@@ -6,6 +6,12 @@ from decimal import Decimal, InvalidOperation
 import requests
 
 BASE = "https://openapi.quidax.io/exchange-open-api/api/v1"
+QUOTE_MAX_AGE = 60
+
+
+def fresh_quote(quote, now):
+    at = quote.get("at")
+    return at is not None and 0 <= now - at <= QUOTE_MAX_AGE
 ORDER_STATES = ("wait", "partial_active", "pending_cancel", "done", "cancel",
                 "partially_filled_before_cancelled", "expired")
 
@@ -130,29 +136,31 @@ class Quidax:
         return records
 
     def quote(self):
-        data = self.request("/markets/btcngn/order_book", params={"ask_limit": 50, "bids_limit": 50})
-        sides = {}
-        for book, side, choose in (("bids", "buy", max), ("asks", "sell", min)):
-            rows = data.get(book) if isinstance(data, dict) else None
+        data = self.request("/markets/btcngn/depth")
+        at = data.get("timestamp") if isinstance(data, dict) else None
+        if type(at) is not int:
+            raise QuidaxConnectionError("Quidax depth timestamp is unavailable")
+        quote = {"at": at / 1000}
+        if not fresh_quote(quote, time.time()):
+            raise QuidaxConnectionError("Quidax depth is stale")
+        for book, side, choose in (("bids", "bid", max), ("asks", "ask", min)):
+            rows = data.get(book)
             if not isinstance(rows, list):
-                raise QuidaxConnectionError("Quidax order book is unavailable")
+                raise QuidaxConnectionError("Quidax depth is unavailable")
             levels = {}
             for row in rows:
-                if (not isinstance(row, dict) or row.get("currency") != "btcngn"
-                        or row.get("side") != side or row.get("state") != "NEW_"):
-                    continue
-                price, qty = decimal(row.get("price")), decimal(row.get("volume"))
+                if not isinstance(row, list) or len(row) != 2:
+                    raise QuidaxConnectionError("Quidax returned an invalid depth level")
+                price, qty = map(decimal, row)
                 if price and qty:
                     levels[price] = levels.get(price, Decimal(0)) + qty
             if not levels:
                 raise QuidaxConnectionError("Quidax order book has insufficient depth")
             price = choose(levels)
-            sides[book] = (price, levels[price])
-        bid, bid_qty = sides["bids"]
-        ask, ask_qty = sides["asks"]
-        if bid > ask:
+            quote[side], quote[side + "_qty"] = price, levels[price]
+        if quote["bid"] > quote["ask"]:
             raise QuidaxConnectionError("Quidax order book is crossed")
-        return dict(bid=bid, bid_qty=bid_qty, ask=ask, ask_qty=ask_qty)
+        return quote
 
     def market_ticker(self):
         data = self.request("/markets/tickers/btcngn")
@@ -173,6 +181,17 @@ class Quidax:
         return dict(last=last, bid=bid, ask=ask)
 
     def candles(self, tick):
+        if "Authorization" in self.headers:
+            try:
+                candles = self.authenticated_candles(tick)
+                if candles and candles[-1][0] == tick:
+                    return candles
+            except QuidaxConnectionError:
+                pass
+        rows = self.request("/markets/btcngn/k", params={"period": 1, "limit": 180})
+        return self.parse_candles(rows, tick, close_index=2, high_index=3, low_index=4)
+
+    def authenticated_candles(self, tick):
         trades = self.request("/trades/btcngn")
         if not isinstance(trades, list) or not trades or not isinstance(trades[0], dict):
             raise QuidaxConnectionError("Quidax recent trade cursor is unavailable")
@@ -180,18 +199,28 @@ class Quidax:
         data = self.request(f"/markets/btcngn/k_with_pending_trades/{cursor}", params={
             "period": 1, "limit": 180, "timestamp": tick - 10800,
         })
-        rows = data.get("k") if isinstance(data, dict) else None
+        return self.parse_candles(data.get("k") if isinstance(data, dict) else None, tick)
+
+    @staticmethod
+    def parse_candles(rows, tick, *, high_index=2, low_index=3, close_index=4):
         if not isinstance(rows, list):
             raise QuidaxConnectionError("Quidax candle response is unsupported")
         candles = {}
         for row in rows:
-            if not isinstance(row, list) or len(row) < 5 or type(row[0]) is not int or row[0] % 60:
+            if not isinstance(row, list) or len(row) < 5 or type(row[0]) is not int:
                 raise QuidaxConnectionError("Quidax returned an invalid candle")
-            close_time = row[0] + 60
+            opened = row[0]
+            if opened >= 10**12 and opened % 1000 == 0:
+                opened //= 1000
+            if opened < 0 or opened % 60 or opened >= 10**12:
+                raise QuidaxConnectionError("Quidax returned an invalid candle timestamp")
+            close_time = opened + 60
             if close_time > tick:
                 continue
-            high, low, close = (decimal(row[index]) for index in (2, 3, 4))
-            if close_time in candles or not 0 < low <= close <= high:
+            opening, high, low, close = (
+                decimal(row[index]) for index in (1, high_index, low_index, close_index)
+            )
+            if close_time in candles or not 0 < low <= min(opening, close) <= max(opening, close) <= high:
                 raise QuidaxConnectionError("Quidax returned inconsistent candles")
             candles[close_time] = (close_time, high, low, close)
         return [candles[at] for at in sorted(candles)]

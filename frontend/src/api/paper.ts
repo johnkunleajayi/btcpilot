@@ -21,6 +21,7 @@ export type MarketObservation = {
   bid?: string | null
   ask?: string | null
   quote_source?: 'book' | 'ticker' | null
+  quote_quality?: 'depth' | 'indicative' | 'unavailable'
   high?: string | null
   dip?: string | null
   rebound?: string | null

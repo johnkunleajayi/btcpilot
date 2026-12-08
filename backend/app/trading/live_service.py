@@ -8,7 +8,7 @@ from cryptography.exceptions import InvalidTag
 from ..store import decode, record
 from .engine import D, amount
 from .live import fresh_state, history_candidates, live_reset, pending, plan_order, reconcile, target, update_wallet
-from .quidax import Quidax, QuidaxConnectionError
+from .quidax import Quidax, QuidaxConnectionError, fresh_quote
 
 
 class LiveService:
@@ -144,6 +144,7 @@ class LiveService:
                 return 0
             row["tick"] = tick
             state = row["state"]
+            state["market_error"] = None
             try:
                 client = self.client(user, row)
                 client.deadline = deadline
@@ -167,10 +168,14 @@ class LiveService:
                         try:
                             candles = client.candles(tick)
                         except QuidaxConnectionError as exc:
-                            state["error"] = str(exc)
-                    quote = client.quote()
-                    state["last_quote"] = quote
-                    intent = plan_order(state, candles, quote, tick)
+                            state["market_error"] = str(exc)
+                    try:
+                        quote = client.quote()
+                    except QuidaxConnectionError as exc:
+                        state["market_error"] = str(exc)
+                    else:
+                        state["last_quote"] = quote
+                        intent = plan_order(state, candles, quote, tick)
                 else:
                     state["error"] = None
             except (QuidaxConnectionError, InvalidOperation) as exc:
@@ -185,6 +190,7 @@ class LiveService:
                 order = state["orders"][intent]
                 if (not self.enabled or not state[order["side"]] or row["tick"] != tick
                         or time.time() - tick >= 900 or time.time() - state["wallet_at"] > 60
+                        or not fresh_quote(quote, time.time())
                         or (deadline is not None and time.monotonic() >= deadline - 1)):
                     order["status"] = "cancelled"
                     break

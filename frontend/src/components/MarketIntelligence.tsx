@@ -32,6 +32,7 @@ export function MarketIntelligence({ market, live }: { market?: MarketObservatio
   const condition = freshness === 'fresh' ? market?.condition : 'unavailable'
   const signal = market?.signal === 'paused' ? 'paused' :
     freshness === 'fresh' ? market?.signal ?? 'unavailable' : 'unavailable'
+  const indicative = market?.quote_quality === 'indicative' || market?.quote_source === 'ticker'
   const dipMet = condition === 'waiting_rebound' || condition === 'opportunity'
   const next = market?.next_at == null ? undefined :
     Math.max(market.next_at, (Math.floor(now / scheduleSeconds) + 1) * scheduleSeconds)
@@ -51,21 +52,25 @@ export function MarketIntelligence({ market, live }: { market?: MarketObservatio
     <dl className="mt-5 grid gap-3 sm:grid-cols-3">
       {([
         ['Last traded', market?.last, 'text-text'],
-        ['Best ask · buy', market?.ask, 'text-accent'],
-        ['Best bid · sell', market?.bid, 'text-amber-200'],
+        [indicative ? 'Reference ask' : 'Best ask · buy', market?.ask, 'text-accent'],
+        [indicative ? 'Reference bid' : 'Best bid · sell', market?.bid, 'text-amber-200'],
       ] as const).map(([label, price, color]) =>
         <div key={label} className="rounded-lg border border-border bg-background/40 p-3 sm:p-4">
           <dt className="text-sm text-text/75">{label}</dt>
           <dd className={`mt-1 break-words text-xl font-semibold tabular-nums ${color}`}>{format(price ?? null)}</dd>
         </div>)}
     </dl>
-    {market?.quote_source === 'ticker' && <p className="mt-2 text-xs text-text/75">
-      Bid and ask from the Quidax ticker. Order-book depth unavailable.
+    {indicative && <p className="mt-2 text-xs text-text/75">
+      Quidax ticker prices are indicative. Live orders require fresh order-book depth.
     </p>}
+    {market?.quote_quality === 'unavailable' && freshness !== 'unavailable' &&
+      <p className="mt-2 text-xs text-text/75">Bid and ask unavailable. Live orders require fresh order-book depth.</p>}
 
     <div className="mt-5 rounded-lg border border-border p-4">
       <h3 className="text-sm font-medium text-text/75">Next buy signal · Quidax</h3>
       <p className="mt-1 font-semibold text-accent">{signals[signal]}</p>
+      {freshness === 'fresh' && condition === 'unavailable' &&
+        <p className="mt-1 text-sm text-text/75">Finalized one-minute candle history is incomplete or unavailable.</p>}
       {signal === 'paused' && condition && condition !== 'unavailable' &&
         <p className="mt-1 text-sm text-text/75">{signals[condition]}</p>}
       <dl className="mt-4 grid gap-3 text-sm sm:grid-cols-3">

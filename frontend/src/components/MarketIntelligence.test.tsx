@@ -38,6 +38,17 @@ test('marks an aged snapshot stale and removes the actionable signal', () => {
   expect(screen.getByText('₦69,900,000.00')).toBeTruthy()
 })
 
+test('labels ticker quotes as reference prices and explains unavailable candle signals', () => {
+  vi.spyOn(Date, 'now').mockReturnValue(now * 1000)
+  render(<MarketIntelligence market={{ ...market, quote_source: 'ticker', quote_quality: 'indicative',
+    signal: 'unavailable', condition: 'unavailable', high: null, dip: null, rebound: null }} live />)
+  expect(screen.getByText('Reference bid')).toBeTruthy()
+  expect(screen.getByText('Reference ask')).toBeTruthy()
+  expect(screen.getByText('₦69,900,000.00')).toBeTruthy()
+  expect(screen.getByText(/Live orders require fresh order-book depth/)).toBeTruthy()
+  expect(screen.getByText(/Finalized one-minute candle history is incomplete or unavailable/)).toBeTruthy()
+})
+
 test('shows awaiting purchase for empty positions and Quidax P&L for managed holdings', () => {
   const base: Slot = {
     id: 'one', holding: null, budget: '5000', qty: '0', cost: '0', realized: '0',

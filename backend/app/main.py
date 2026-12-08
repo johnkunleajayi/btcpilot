@@ -130,7 +130,8 @@ def create_app(config=None, store=None):
             metadata = {
                 "live": True, "connection": ("error" if state["error"] else
                                              "connected" if connected else "disconnected"),
-                "connected": connected, "wallet_at": state["wallet_at"], "live_error": state["error"],
+                "connected": connected, "wallet_at": state["wallet_at"],
+                "live_error": state["error"] or state.get("market_error"),
                 "wallet_ngn": state["wallet"]["ngn"]["balance"] if state["wallet"] else None,
                 "can_connect": vault is not None, "execution_enabled": live.enabled,
             }
@@ -349,14 +350,17 @@ def create_app(config=None, store=None):
                 quote = quotes[tick]
             else:
                 candles, quote = synthetic_market(tick, now)
-            result = {"tick": tick, "users_processed": run_tick(db, candles, quote, tick, now)}
-            if vault:
-                result["live_users_processed"] = live.run_tick(tick)
             try:
-                observe_market(db, tick, config["QUIDAX_MARKET_DATA_KEY"])
-            except DatabaseError:
-                logging.getLogger(__name__).warning("Market observation could not be saved")
-            return result
+                result = {"tick": tick, "users_processed": run_tick(db, candles, quote, tick, now)}
+                if vault:
+                    result["live_users_processed"] = live.run_tick(tick)
+                return result
+            finally:
+                try:
+                    observe_market(db, tick, config["QUIDAX_MARKET_DATA_KEY"])
+                except DatabaseError as exc:
+                    logging.getLogger(__name__).warning("Market observation could not be saved (SQLSTATE %s)",
+                                                       exc.sqlstate)
         except (ValueError, OSError, KeyError, InvalidOperation):
             raise HTTPException(503, "Paper market fixture unavailable or invalid") from None
 
