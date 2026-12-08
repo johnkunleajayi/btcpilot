@@ -19,6 +19,7 @@ from google.auth.transport.requests import Request as GoogleRequest
 from google.oauth2.id_token import verify_oauth2_token
 from pydantic import BaseModel, ConfigDict, Field
 
+from .chart_market import chart_router
 from .config import load_config
 from .trading.engine import FEE, PENDING, amount, audit, cancel, override, reconcile_paper, reserve, reset, sell_terms
 from .trading.scheduler import fixture, run_tick, synthetic_market
@@ -67,6 +68,7 @@ def google_photo_url(value):
 def create_app(config=None, store=None):
     config = load_config(config)
     application = FastAPI(title="BTCPilot", docs_url=None, redoc_url=None, openapi_url=None)
+    application.include_router(chart_router)
     callback = config["GOOGLE_REDIRECT_URI"] or ""
     origin = urlsplit(callback)
     loopback = origin.hostname in {"localhost", "127.0.0.1"} and origin.scheme == "http"
@@ -89,8 +91,9 @@ def create_app(config=None, store=None):
             response = JSONResponse({"detail": "Request is too large"}, status_code=413)
         else:
             response = await call_next(request)
+        if not request.url.path.startswith("/api/chart/btcngn/") or "Cache-Control" not in response.headers:
+            response.headers["Cache-Control"] = "no-store"
         response.headers.update({
-            "Cache-Control": "no-store",
             "Referrer-Policy": "no-referrer",
             "X-Content-Type-Options": "nosniff",
         })

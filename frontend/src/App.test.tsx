@@ -39,6 +39,7 @@ test('links the signed-out user to Google through the same-origin API', async ()
   expect(screen.queryByRole('button', { name: 'Account menu' })).toBeNull()
   expect((await screen.findByRole('link', { name: 'Sign in with Google' })).getAttribute('href'))
     .toBe('/api/auth/google')
+  expect(screen.getByRole('heading', { name: 'BTC/NGN candlestick chart' })).toBeTruthy()
 })
 
 test('renders three positions and toggles Buy independently with CSRF', async () => {
@@ -138,6 +139,7 @@ test('Live mode displays provider balances and sends Live controls to their own 
     available: '123456.78', btc: '0.00321', connection: 'connected',
     connected: true, can_connect: true, execution_enabled: true, wallet_at: 1796731563 }
   const fetchMock = vi.fn(async (url: string, options?: RequestInit) => {
+    if (url.startsWith('/api/chart/')) return Response.json({}, { status: 502 })
     if (url.endsWith('dashboard?mode=live')) return Response.json(liveAccount)
     if (url.endsWith('/dashboard')) return Response.json(account)
     if (url.endsWith('/live/action/buy')) liveAccount.buy = JSON.parse(String(options?.body)).enable
@@ -146,8 +148,14 @@ test('Live mode displays provider balances and sends Live controls to their own 
   vi.stubGlobal('fetch', fetchMock)
   render(<DashboardPage />)
   await screen.findByRole('heading', { name: 'Paper wallet' })
+  const chart = screen.getByRole('region', { name: 'BTC/NGN candlestick chart' })
+  expect(chart.previousElementSibling?.textContent).toContain('BTC/NGN Market Intelligence')
+  expect(chart.nextElementSibling?.textContent).toContain('Positions')
+  await screen.findByRole('button', { name: 'Retry chart' })
   fireEvent.click(screen.getByRole('button', { name: 'Live' }))
   await screen.findByRole('heading', { name: 'Quidax wallet' })
+  expect(screen.getByRole('region', { name: 'BTC/NGN candlestick chart' })).toBe(chart)
+  expect(screen.getByRole('button', { name: 'Retry chart' })).toBeTruthy()
   expect(screen.getByText('0.00321')).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: 'Start Buy' }))
   await screen.findByRole('button', { name: 'Stop Buy' })

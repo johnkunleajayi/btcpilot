@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api, ApiError, type Dashboard, type Payload, type Submit } from '../api/paper'
 import { AccountMenu } from '../components/AccountMenu'
+import { BitcoinChart } from '../components/BitcoinChart'
 import { MarketIntelligence } from '../components/MarketIntelligence'
 import { Metric } from '../components/Metric'
 import { PositionCard } from '../components/PositionCard'
@@ -80,10 +81,13 @@ export function DashboardPage() {
     </header>
     {error && <p role="alert" className="rounded-lg border border-red-400/60 bg-panel p-3 text-red-200">{error}</p>}
     {!account && !error && <p role="status">Loading account…</p>}
-    {account && !account.authenticated && <section className={panel}>
-      <p className="mb-3">Sign in to manage your paper wallet and positions.</p>
-      <a href="/api/auth/google">Sign in with Google</a>
-    </section>}
+    {account && !account.authenticated && <>
+      <section className={panel}>
+        <p className="mb-3">Sign in to manage your paper wallet and positions.</p>
+        <a href="/api/auth/google">Sign in with Google</a>
+      </section>
+      <BitcoinChart />
+    </>}
     {account?.authenticated && <>
       <div role="group" aria-label="Trading mode" className="flex gap-2">
         <button disabled={busy} aria-pressed={!live} onClick={() => void changeMode('paper')}>Paper</button>
@@ -159,6 +163,7 @@ export function DashboardPage() {
         </form>
       </section>
       <MarketIntelligence market={account.market} live={live === true} />
+      <BitcoinChart />
       <section className={panel}>
         <h2 className="mb-4 text-2xl font-semibold">Positions</h2>
         {account.slots.length ? <div className="grid gap-4 lg:grid-cols-3">
