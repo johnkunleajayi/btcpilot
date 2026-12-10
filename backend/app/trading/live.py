@@ -9,6 +9,18 @@ from .quidax import QuidaxConnectionError, decimal, identifier
 
 FINAL = {"done", "cancel", "partially_filled_before_cancelled", "expired"}
 OPEN = {"wait", "partial_active", "pending_cancel"}
+WALLET_FILL = "wallet:buy"
+CENT = D("0.01")
+
+
+def buy_ceiling(qty, limit):
+    return qty * limit * (1 + FEE)
+
+
+def buy_reservation(order):
+    return buy_ceiling(order["remaining"], order["limit"]) if "total_budget" in order else (
+        order["remaining"] * order["limit"]
+    )
 
 
 def fresh_state():
@@ -52,13 +64,13 @@ def target(slot):
 
 def plan_order(state, candles, quote, tick):
     open_orders = pending(state)
-    if any(order["status"] == "unknown" for order in open_orders):
+    # Keep a pending buy's wallet baseline free of overlapping BTCPilot activity.
+    if any(order["status"] == "unknown" or order["side"] == "buy" for order in open_orders):
         return None
     busy_slots = {order["slot"] for order in open_orders}
     wallet = state["wallet"]
     reserved_btc = sum((o["remaining"] * (1 + FEE)
                         for o in open_orders if o["side"] == "sell"), D(0))
-    reserved_ngn = sum((o["remaining"] * o["limit"]                        for o in open_orders if o["side"] == "buy"), D(0))
     if state["sell"]:
         for slot in state["slots"]:
             if slot["id"] in busy_slots:
@@ -68,7 +80,7 @@ def plan_order(state, candles, quote, tick):
                     and qty * limit >= MINIMUM
                     and qty * (1 + FEE) <= available(wallet, "btc") - reserved_btc):
                 return create_intent(state, slot, "sell", limit, qty, tick)
-    if not state["buy"]:
+    if not state["buy"] or open_orders:
         return None
     event = detect(candles, tick)
     if event is None or event in state["events"]:
@@ -77,18 +89,21 @@ def plan_order(state, candles, quote, tick):
     for slot in state["slots"]:
         if slot["qty"] or slot["id"] in busy_slots:
             continue
-        funded = min(slot["budget"], state["cash"] - reserved_ngn)
-        qty = min(funded / limit, quote["ask_qty"]).quantize(LOT, rounding=ROUND_DOWN)
-        if qty * limit >= MINIMUM:
-            return create_intent(state, slot, "buy", limit, qty, tick, event)
+        funded = min(slot["budget"], state["cash"])
+        qty = min(funded / buy_ceiling(D(1), limit), quote["ask_qty"]).quantize(LOT, rounding=ROUND_DOWN)
+        if qty * limit >= MINIMUM and buy_ceiling(qty, limit) <= funded:
+            return create_intent(state, slot, "buy", limit, qty, tick, event, total_budget=funded)
     return None
 
 
-def create_intent(state, slot, side, limit, qty, tick, event=None):
+def create_intent(state, slot, side, limit, qty, tick, event=None, *, total_budget=None):
     key = uuid4().hex
     state["orders"][key] = dict(id=key, slot=slot["id"], side=side, limit=limit,
                                 qty=qty, remaining=qty, status="unknown", exchange_id=None,
                                 fills={}, wallet_before=deepcopy(state["wallet"]), tick=tick)
+    if total_budget is not None:
+        state["orders"][key].update(total_budget=total_budget, wallet_exclusive=True,
+                                    baseline_at=state["wallet_at"])
     if event:
         state["events"][event] = key
     return key
@@ -124,6 +139,68 @@ def units(value, currency):
     return decimal(value.get("amount"))
 
 
+def reconcile_wallet_buy(state, order, data, executed, status):
+    """Recognize a cumulative purchase only when matched order and wallet agree."""
+    if not executed:
+        raise QuidaxConnectionError("Quidax execution totals cannot yet be reconciled")
+    fills = order["fills"]
+    recorded_qty = sum((fill["qty"] for fill in fills.values()), D(0))
+    recorded_cost = sum((fill["gross"] for fill in fills.values()), D(0))
+    if executed < recorded_qty:
+        raise QuidaxConnectionError("Quidax execution totals cannot yet be reconciled")
+
+    before, after = order["wallet_before"], state["wallet"]
+    if executed > recorded_qty:
+        exclusive = order.get("wallet_exclusive", len(state["orders"]) == 1)
+        if not exclusive or any(before[currency]["locked"] for currency in ("btc", "ngn")):
+            raise QuidaxConnectionError("Wallet changes cannot be attributed to this buy")
+        btc = after["btc"]["balance"] - before["btc"]["balance"]
+        cost = before["ngn"]["balance"] - after["ngn"]["balance"]
+        average = units(data.get("avg_price"), "ngn")
+        remaining = order["qty"] - executed
+        # The wallet balance is total NGN. A change in locked NGN alone is never expenditure.
+        if (btc != executed * (1 - FEE) or after["btc"]["locked"] or not average
+                or average > order["limit"] or abs(cost - executed * average) > CENT / 2
+                or not recorded_cost < cost
+                or after["ngn"]["locked"] > buy_ceiling(remaining, order["limit"]) + CENT / 2):
+            raise QuidaxConnectionError("Wallet changes cannot be attributed to this buy")
+
+        slot = next(s for s in state["slots"] if s["id"] == order["slot"])
+        spent = cost - recorded_cost
+        if cost > order.get("total_budget", slot["budget"]) or slot["cost"] + spent > slot["budget"]:
+            raise QuidaxConnectionError("Quidax purchase exceeded the authorized budget")
+        new_qty = executed - recorded_qty
+        fee = new_qty * FEE
+        previous = fills.get(WALLET_FILL, {"qty": D(0), "gross": D(0), "fee": D(0)})
+        wallet_qty, wallet_cost = previous["qty"] + new_qty, previous["gross"] + spent
+        fills[WALLET_FILL] = dict(qty=wallet_qty, gross=wallet_cost, price=wallet_cost / wallet_qty,
+                                  fee=previous["fee"] + fee, currency="btc", fee_source="modeled")
+        slot["qty"] += new_qty - fee
+        slot["cost"] += spent
+        slot["buy_value"] += spent
+        slot["buy_qty"] += new_qty
+        slot["buy_fee"] += fee
+        slot["holding"] = order["id"]
+
+    update_order_snapshot(state, order, fills, executed, status)
+
+
+def update_order_snapshot(state, order, fills, executed, status):
+    after = deepcopy(state["wallet"])
+    before = order["wallet_before"]
+    delta = {currency: after[currency]["balance"] - before[currency]["balance"]
+             for currency in ("btc", "ngn")}
+    order.update(fills=fills, remaining=order["qty"] - executed, wallet_after=after, wallet_delta=delta,
+                 status=("filled" if status == "done" else "cancelled") if status in FINAL else
+                        ("partial" if executed else "submitted"))
+    if order["side"] == "buy" and executed:
+        net = executed - sum((f["fee"] for f in fills.values() if f["currency"] == "btc"), D(0))
+        cost = sum((f["gross"] + (f["fee"] if f["currency"] == "ngn" else D(0))
+                    for f in fills.values()), D(0))
+        if net > 0:
+            order["effective_buy_price"] = cost / net
+
+
 def reconcile(state, order, data):
     """Book order-linked fills using the fixed BTC fee model."""
     if (market_id(data) != "btcngn" or data.get("side") != order["side"]
@@ -133,8 +210,15 @@ def reconcile(state, order, data):
     if status not in FINAL | OPEN:
         raise QuidaxConnectionError("Quidax returned an unsupported order state")
     executed = units(data.get("executed_volume"), "btc")
-    trades = data.get("trades", [] if executed == 0 else None)
-    if not isinstance(trades, list) or executed > order["qty"]:
+    trades = data.get("trades")
+    if executed > order["qty"]:
+        raise QuidaxConnectionError("Quidax execution exceeds the submitted quantity")
+    if order["side"] == "buy" and (WALLET_FILL in order["fills"] or (executed and trades in (None, []))):
+        reconcile_wallet_buy(state, order, data, executed, status)
+        return
+    if trades is None and not executed:
+        trades = []
+    if not isinstance(trades, list):
         raise QuidaxConnectionError("Quidax order fills are unavailable")
 
     slot = next(s for s in state["slots"] if s["id"] == order["slot"])
@@ -145,15 +229,19 @@ def reconcile(state, order, data):
         if not isinstance(trade, dict):
             raise QuidaxConnectionError("Quidax returned an invalid fill")
         key = identifier(trade.get("id"))
-        if key in seen or market_id(trade) != "btcngn":
+        if trade.get("market") is not None and market_id(trade) != "btcngn":
             raise QuidaxConnectionError("Quidax returned conflicting fills")
-        seen.add(key)
         qty = units(trade.get("volume"), "btc")
         gross = units(trade.get("total"), "ngn")
         price = units(trade.get("price"), "ngn")
         if not qty or not gross or not price:
             raise QuidaxConnectionError("Quidax returned invalid fill totals")
         fill = dict(qty=qty, price=price, gross=gross)
+        if key in seen:
+            if any(fills[key].get(field) != value for field, value in fill.items()):
+                raise QuidaxConnectionError("Quidax returned conflicting fills")
+            continue
+        seen.add(key)
         total += qty
         if previous := fills.get(key):
             if any(previous.get(field) != value for field, value in fill.items()):
@@ -163,7 +251,8 @@ def reconcile(state, order, data):
         fill.update(fee=fee, currency="btc", fee_source="modeled")
         if order["side"] == "buy":
             net_qty = qty - fee
-            if price > order["limit"] or updated["cost"] + gross > updated["budget"]:
+            if (price > order["limit"] or updated["cost"] + gross
+                    > min(updated["budget"], order.get("total_budget", updated["budget"]))):
                 raise QuidaxConnectionError("Quidax purchase exceeded the reserved budget or price")
             updated["qty"] += net_qty
             updated["cost"] += gross
@@ -183,14 +272,15 @@ def reconcile(state, order, data):
 
     if total != executed or not set(order["fills"]).issubset(seen) or (status == "done" and not executed):
         raise QuidaxConnectionError("Quidax execution totals cannot yet be reconciled")
+    if order["side"] == "buy" and executed and data.get("avg_price"):
+        try:
+            reconcile_wallet_buy(state, order, data, executed, status)
+        except QuidaxConnectionError:
+            pass  # Valid order-linked trades can settle while the wallet is delayed.
+        else:
+            return
     slot.update(updated)
-    after = deepcopy(state["wallet"])
-    before = order["wallet_before"]
-    delta = {currency: after[currency]["balance"] - before[currency]["balance"]
-             for currency in ("btc", "ngn")}
-    order.update(fills=fills, remaining=order["qty"] - executed, wallet_after=after, wallet_delta=delta,
-                 status=("filled" if status == "done" else "cancelled") if status in FINAL else
-                        ("partial" if executed else "submitted"))
+    update_order_snapshot(state, order, fills, executed, status)
     if order["side"] == "sell" and status in FINAL and not sell_quantity(slot["qty"]):
         if slot["qty"]:
             order["detached_dust"] = {"qty": slot["qty"], "cost": slot["cost"]}

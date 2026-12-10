@@ -24,7 +24,7 @@ from .config import load_config
 from .trading.engine import FEE, PENDING, amount, audit, cancel, override, reconcile_paper, reserve, reset, sell_terms
 from .trading.scheduler import fixture, run_tick, synthetic_market
 from .security import CredentialVault, equal, pkce, token
-from .trading.live import fresh_state, pending, target
+from .trading.live import buy_reservation, fresh_state, pending, target
 from .trading.live_service import LiveService
 from .trading.market import dashboard_market, observe_market
 from .trading.quidax import QuidaxConnectionError
@@ -159,7 +159,7 @@ def create_app(config=None, store=None):
                 if quote and slot["qty"] else None,
                 "average_buy": slot["buy_value"] / slot["buy_qty"] if slot["buy_qty"] else None,
             })
-        reserved = (sum((o["remaining"] * o["limit"]
+        reserved = (sum((buy_reservation(o)
                          for o in pending(state) if o["side"] == "buy"), Decimal(0))
                     if live_mode else reserve(state))
         orders = list(state["orders"].values())

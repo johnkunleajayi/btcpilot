@@ -69,7 +69,9 @@ remain independent.
 1. Validate authenticated BTC/NGN wallet and market responses and order detail fixtures
    before any rollout. Verify that the chosen personal Quidax keys have trading and wallet
    access and cannot withdraw or transfer. A successful wallet read does not establish
-   these permissions. Validate the fee ceiling and currency assumptions against the account.
+   these permissions. BTCPilot books a fixed 0.1% BTC fee per live fill. Buy fees
+   reduce BTC acquired, and sell orders reserve BTC for the fee in addition to the
+   order quantity. Reported exchange fees are optional for reconciliation.
 2. Use a disposable direct Neon branch for integration tests. For the intended deployment,
    apply the additive migration with the verified backend `DATABASE_URL` and migration
    role. From `C:\btcpilot\backend`, run
@@ -83,6 +85,32 @@ remain independent.
    sandbox or controlled rollout have been validated and explicitly authorized.
    Start Buy and Start Sell remain separate per-user authorizations.
 
+### Public BTC/NGN candlestick chart
+
+The landing page and both dashboards use the same chart and public read-only
+`GET /api/chart/btcngn/{timeframe}` endpoint. The backend uses Quidax's public
+ticker and candles. The 4h timeframe is aggregated from consecutive UTC-aligned
+1h candles because the public 240-minute request returned no series. The chart
+polls every 45 seconds while visible. A per-timeframe cache bounds upstream
+requests and can show the last successful candle data as delayed during a brief
+outage. The chart has no database, credentials, or scheduler dependencies.
+
+### Market Intelligence
+
+The existing quarter-hour job stores one read-only Quidax BTC/NGN snapshot after
+trading processing. Both dashboard modes read that snapshot. Paper orders still use
+the configured simulator or fixture. Progress and indicative P&L use the mode's
+position accounting and the snapshot bid.
+
+Apply backend migration `003_market_observation.sql` with the existing
+`python -m app.store` command before releasing the backend. Configure the optional
+backend-only `QUIDAX_MARKET_DATA_KEY` with a market-read credential for the recent-trade
+cursor used by authenticated candle retrieval. Public one-minute candles can supply
+finalized history when the authenticated feed is unavailable. Live orders use
+Quidax's timestamped depth feed and recheck its age before submission. When depth
+is unavailable, ticker bid and ask are displayed as reference prices. Without
+contiguous finalized candles, the card marks signal evaluation unavailable.
+
 ### Exchange behavior and limitations
 
 The adapter uses the Quidax Exchange API v1. It reads
@@ -92,24 +120,29 @@ The adapter uses the Quidax Exchange API v1. It reads
 It submits only price-bounded `POST /users/me/orders` limit orders. No transfer or withdrawal
 endpoint is used.
 
-The adapter uses the existing detector and the published BTC/NGN limits. It reserves buy
-notional plus a 0.1% fee ceiling and estimates sell proceeds using a 0.1% NGN fee.
-For attributed fills, BTC fees reduce acquired BTC and NGN buy fees increase cost basis.
-NGN sell fees reduce realized proceeds. A sell's size is capped by the position's tracked
-BTC and the available wallet quantity. The existing holding-specific target override remains
-effective, including an explicit below-cost target. Balance changes are stored as evidence
-and never credited as fills.
+The adapter uses the existing detector and the published BTC/NGN limits. Buy sizing
+rounds down to an exchange lot after allowing for the modeled 0.1% fee within the
+position's NGN cap. Buys credit gross filled BTC less the modeled BTC fee. Sell sizing
+reserves the order quantity plus its BTC fee from both the managed position and the
+available wallet balance. The default sell target divides 102% of the remaining cost
+basis by the fee-adjusted, lot-rounded order quantity. Realized P&L deducts the cost
+basis of both the BTC sold and the BTC used for the modeled fee. Holding-specific
+target overrides still apply, including explicit below-cost targets. A buy can book
+wallet changes before terminal status when its linked order's executed BTC volume
+and average price corroborate both wallet changes. Other BTCPilot orders wait while
+a buy is pending to keep its wallet evidence attributable.
 
 The pre-order wallet snapshot and internal intent are committed before submission. Later
 ticks reconcile known orders by exchange ID and deduplicate by trade ID. Quidax's published
 create schema has no client order reference to send. After a lost acknowledgement the
 scheduler checks history but keeps the reservation and pauses new orders unless attribution
 can be established. Similar manual orders cannot be picked automatically. Known orders
-whose fees or fill data are missing remain reserved. The documented order examples omit an
-authoritative per-fill fee field. The adapter can use attributable same-order fills with an
-explicit amount-and-denomination fee, but that authenticated response variant and the
-candle payload and timestamps require exchange validation. Trades with BTC-denominated sell
-fees are not supported. No cancellation request is sent when stopping a side. An order
+with neither usable fill records nor corroborated wallet evidence remain reserved.
+Order-linked fills reconcile using the fixed
+internal fee model even when the exchange omits fee fields. Previously booked fills
+retain their original accounting. A legacy pending sell that exceeds its managed BTC
+after the modeled fee cannot be reconciled automatically. No cancellation request is
+sent when stopping a side. An order
 already accepted by Quidax may still fill. Reset and credential changes wait for pending
 orders to settle.
 

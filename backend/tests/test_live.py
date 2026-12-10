@@ -10,8 +10,9 @@ from fastapi.testclient import TestClient
 
 from app.main import create_app
 from app.security import CredentialVault, pkce
-from app.trading.engine import D
-from app.trading.live import fresh_state, live_reset, pending, plan_order, reconcile, target, update_wallet
+from app.trading.engine import D, LOT
+from app.trading.live import (buy_ceiling, buy_reservation, fresh_state, live_reset, pending, plan_order,
+                              reconcile, target, update_wallet)
 from app.trading.live_service import LiveService
 from app.trading.quidax import Quidax, QuidaxConnectionError
 from app.trading.scheduler import synthetic_market
@@ -190,10 +191,130 @@ class LiveTests(TestCase):
         update_wallet(state, changed, TICK)
         data = buy_fill("buy-123")
         del data["trades"]
-        with self.assertRaisesRegex(QuidaxConnectionError, "fills are unavailable"):
+        data["avg_price"] = leg("NGN", 73000000)
+        with self.assertRaisesRegex(QuidaxConnectionError, "cannot be attributed"):
             reconcile(state, order, data)
+        self.assertIsNone(plan_order(state, self.candles, self.quote, TICK + 14400))
         self.assertEqual(state["slots"][0]["qty"], 0)
         self.assertIn(order, pending(state))
+
+    def test_three_buy_intents_respect_inclusive_budget_at_lot_boundary(self):
+        state = self.state()
+        live_reset(state, D(15000), "exact")
+        state["buy"] = True
+        reserved = D(0)
+        for index in range(3):
+            tick = TICK + index * 14400
+            candles, quote = synthetic_market(tick, tick)
+            quote["ask"] = D(50000000)
+            order = state["orders"][plan_order(state, candles, quote, tick)]
+            self.assertEqual(order["slot"], state["slots"][index]["id"])
+            self.assertEqual(order["total_budget"], D(5000))
+            self.assertLessEqual(buy_reservation(order), D(5000))
+            self.assertGreater(buy_ceiling(order["qty"] + LOT, order["limit"]), D(5000))
+            reserved += buy_reservation(order)
+            state["slots"][index]["qty"] = order["qty"]
+            order["status"] = "filled"
+        self.assertLessEqual(reserved, D(15000))
+
+    def test_scheduled_wallet_partial_replay_restart_completion_and_sale(self):
+        self.enable("buy")
+        self.client.submit.return_value = "buy-123"
+        with patch("app.trading.live_service.time.time", return_value=TICK):
+            self.service.run_account(self.user, TICK)
+        order = pending(self.state())[0]
+        self.assertEqual(order["wallet_before"], WALLET)
+        self.assertEqual(order["submitted_at"], TICK)
+        gross = D("0.00003")
+        price = D(73000000)
+        partial = dict(id="buy-123", market="btcngn", side="buy", status="wait",
+                       executed_volume=leg("BTC", gross), avg_price=leg("NGN", price))
+        self.client.order.return_value = partial
+
+        def settle_wallet(qty, locked=D(0)):
+            wallet = deepcopy(WALLET)
+            wallet["btc"]["balance"] += qty * D(".999")
+            wallet["ngn"]["balance"] -= qty * price
+            wallet["ngn"]["locked"] = locked
+            self.client.snapshot.return_value = ("quidax-account", wallet)
+
+        settle_wallet(gross, D(2190))
+        with patch("app.trading.live_service.time.time", return_value=TICK + 900):
+            self.service.run_account(self.user, TICK + 900)
+        self.assertEqual(self.state()["slots"][0]["qty"], D(".00002997"))
+        self.assertEqual(self.state()["slots"][0]["cost"], D(2190))
+        self.assertEqual(pending(self.state())[0]["status"], "partial")
+
+        restarted = MemoryLiveService(self.client)
+        restarted.rows = deepcopy(self.service.rows)
+        self.service = restarted
+        with patch("app.trading.live_service.time.time", return_value=TICK + 1800):
+            self.service.run_account(self.user, TICK + 1800)
+        self.assertEqual(self.state()["slots"][0]["qty"], D(".00002997"))
+        self.assertEqual(self.state()["slots"][0]["cost"], D(2190))
+        self.client.submit.assert_called_once()
+
+        self.enable("sell")
+        settle_wallet(gross * 2)
+        self.client.order.return_value = {**partial, "status": "done", "executed_volume": leg("BTC", gross * 2)}
+        expected_qty = D(".00005994")
+        expected_cost = D(4380)
+        sell_qty, limit = target({**self.state()["slots"][0], "qty": expected_qty, "cost": expected_cost})
+        self.client.quote.return_value = dict(at=TICK + 2700, bid=limit, bid_qty=D(1),
+                                             ask=limit + 1, ask_qty=D(1))
+        self.client.submit.return_value = "sell-123"
+        with patch("app.trading.live_service.time.time", return_value=TICK + 2700):
+            self.service.run_account(self.user, TICK + 2700)
+        slot = self.state()["slots"][0]
+        self.assertEqual(slot["qty"], expected_qty)
+        self.assertEqual(slot["cost"], expected_cost)
+        self.assertGreaterEqual(sell_qty * limit, expected_cost * D("1.02"))
+        sale = pending(self.state())[0]
+        self.assertEqual((sale["side"], sale["qty"], sale["exchange_id"]), ("sell", sell_qty, "sell-123"))
+        self.assertLess(sell_qty * D("1.001"), expected_qty)
+
+    def test_legacy_incident_wallet_deltas_require_matching_exchange_execution(self):
+        state = self.state()
+        state["buy"] = True
+        baseline = deepcopy(WALLET)
+        baseline["btc"]["balance"] = D(".0000534870")
+        baseline["ngn"]["balance"] = D("18734.91")
+        update_wallet(state, baseline, TICK)
+        order = state["orders"][plan_order(state, self.candles, {**self.quote, "ask": D(74038037)}, TICK)]
+        order.update(status="submitted", exchange_id="incident")
+        del order["wallet_exclusive"], order["total_budget"]
+        payload = dict(id="incident", market="btcngn", side="buy", status="wait",
+                       executed_volume=leg("BTC", ".00006"), avg_price=leg("NGN", 74038037))
+
+        current = deepcopy(baseline)
+        current["ngn"]["locked"] = D("4442.28")
+        update_wallet(state, current, TICK + 900)
+        with self.assertRaisesRegex(QuidaxConnectionError, "cannot be attributed"):
+            reconcile(state, order, payload)
+        self.assertEqual(buy_reservation(order), D("4442.28222"))
+
+        current["ngn"].update(balance=D("14292.63"), locked=D(0))
+        current["btc"]["balance"] = D(".0001134270")
+        update_wallet(state, current, TICK + 900)
+        reconcile(state, order, payload)
+        self.assertEqual(state["slots"][0]["qty"], D(".00005994"))
+        self.assertEqual(state["slots"][0]["cost"], D("4442.28"))
+        self.assertEqual(order["status"], "partial")
+        self.assertEqual(order["effective_buy_price"], D("4442.28") / D(".00005994"))
+        self.assertEqual(buy_reservation(order), D(0))
+
+    def test_inherited_market_and_identical_trade_rows_do_not_double_book(self):
+        state = self.state()
+        state["buy"] = True
+        order = state["orders"][plan_order(state, self.candles, self.quote, TICK)]
+        order["exchange_id"] = "buy-123"
+        data = buy_fill("buy-123")
+        trade = data["trades"][0]
+        del trade["market"]
+        data["trades"].append(deepcopy(trade))
+        reconcile(state, order, data)
+        self.assertEqual(len(order["fills"]), 1)
+        self.assertEqual(state["slots"][0]["qty"], D(".00005994"))
 
     def test_documented_empty_cancel_releases_only_the_order_reservation(self):
         # Adapt the official order.cancelled example's amount/unit shape to BTC/NGN.

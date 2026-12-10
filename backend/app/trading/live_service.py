@@ -197,6 +197,7 @@ class LiveService:
                 try:
                     client = self.client(user, row)
                     client.deadline = deadline
+                    order["submitted_at"] = int(time.time())
                     order["exchange_id"] = client.submit(order)
                     order["status"] = "submitted"
                 except QuidaxConnectionError:
