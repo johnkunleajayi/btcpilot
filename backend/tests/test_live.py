@@ -299,9 +299,66 @@ class LiveTests(TestCase):
         reconcile(state, order, payload)
         self.assertEqual(state["slots"][0]["qty"], D(".00005994"))
         self.assertEqual(state["slots"][0]["cost"], D("4442.28"))
-        self.assertEqual(order["status"], "partial")
+        self.assertEqual(order["status"], "filled")
+        self.assertEqual(order["exchange_status"], "wait")
         self.assertEqual(order["effective_buy_price"], D("4442.28") / D(".00005994"))
         self.assertEqual(buy_reservation(order), D(0))
+
+    def test_existing_production_purchase_recovers_on_scheduled_run_after_restart(self):
+        state = self.state()
+        live_reset(state, D(15000), "incident-allocation")
+        state.update(buy=True, sell=True, error="Quidax returned conflicting fills")
+        baseline = {"btc": {"balance": D("0.0000534870"), "locked": D(0)},
+                    "ngn": {"balance": D("18734.9123955357"), "locked": D(0)}}
+        update_wallet(state, baseline, TICK)
+        key = plan_order(state, self.candles, {**self.quote, "ask": D(74038037)}, TICK)
+        order = state["orders"][key]
+        exchange_id = "6343f43c733f4b908c23ddafc8dc7e3c1796844580626"
+        order.update(status="submitted", exchange_id=exchange_id)
+        del order["wallet_exclusive"], order["total_budget"]
+        self.service.rows[self.user]["tick"] = TICK
+        self.client.order.return_value = dict(
+            id=exchange_id, market="btcngn", side="buy", status="wait",
+            executed_volume=leg("BTC", ".00006"), avg_price=leg("NGN", 74038037),
+            trades=[{**buy_fill(exchange_id)["trades"][0], "market": "other"}],
+        )
+        wallet = {"btc": {"balance": D("0.0001134270"), "locked": D(0)},
+                  "ngn": {"balance": D("14292.6301755357"), "locked": D(0)}}
+        self.client.snapshot.return_value = ("quidax-account", wallet)
+        recovery = TICK + 14400
+        self.client.candles.return_value, quote = synthetic_market(recovery, recovery)
+        self.client.quote.return_value = quote
+
+        restarted = MemoryLiveService(self.client)
+        restarted.rows = deepcopy(self.service.rows)
+        with patch("app.trading.live_service.time.time", return_value=recovery):
+            self.assertEqual(restarted.run_account(self.user, recovery), 1)
+            self.assertEqual(restarted.run_account(self.user, recovery), 0)
+        saved = restarted.rows[self.user]["state"]
+        holding = saved["slots"][0]
+        self.assertEqual(holding["qty"], D("0.00005994"))
+        self.assertEqual(saved["wallet"]["btc"]["balance"] - holding["qty"], baseline["btc"]["balance"])
+        self.assertEqual(holding["cost"], D("4442.28222"))
+        self.assertEqual(holding["holding"], key)
+        self.assertEqual(saved["orders"][key]["status"], "filled")
+        self.assertEqual(saved["orders"][key]["remaining"], D(0))
+        self.assertIsNone(saved["error"])
+        sell_qty, sell_price = target(holding)
+        self.assertEqual((sell_qty, sell_price), (D("0.00005"), D(90622558)))
+        self.assertGreaterEqual(sell_qty * sell_price, holding["cost"] * D("1.02"))
+        self.assertLessEqual(sell_qty * D("1.001"), holding["qty"])
+        self.client.submit.assert_not_called()
+
+        again = MemoryLiveService(self.client)
+        again.rows = deepcopy(restarted.rows)
+        self.client.candles.return_value = []
+        self.client.quote.return_value = {**quote, "at": recovery + 900}
+        with patch("app.trading.live_service.time.time", return_value=recovery + 900):
+            self.assertEqual(again.run_account(self.user, recovery + 900), 1)
+        self.assertEqual(again.rows[self.user]["state"]["slots"][0], holding)
+        self.assertEqual(len(again.rows[self.user]["state"]["orders"]), 1)
+        self.client.submit.assert_not_called()
+        self.client.order.assert_called_once_with(exchange_id)
 
     def test_inherited_market_and_identical_trade_rows_do_not_double_book(self):
         state = self.state()

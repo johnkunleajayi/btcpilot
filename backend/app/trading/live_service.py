@@ -7,7 +7,7 @@ from cryptography.exceptions import InvalidTag
 
 from ..store import decode, record
 from .engine import D, amount
-from .live import fresh_state, history_candidates, live_reset, pending, plan_order, reconcile, target, update_wallet
+from .live import WALLET_FILL, fresh_state, history_candidates, live_reset, pending, plan_order, reconcile, target, update_wallet
 from .quidax import Quidax, QuidaxConnectionError, fresh_quote
 
 
@@ -139,6 +139,7 @@ class LiveService:
 
     def run_account(self, user, tick, deadline=None):
         intent = None
+        recovered_buy = False
         with self.edit(user) as row:
             if not row["encrypted"] or (row["tick"] is not None and row["tick"] >= tick):
                 return 0
@@ -152,6 +153,7 @@ class LiveService:
                 for order in pending(state):
                     if order["exchange_id"]:
                         reconcile(state, order, client.order(order["exchange_id"]))
+                        recovered_buy |= WALLET_FILL in order["fills"] and order["status"] == "filled"
                     else:
                         # This endpoint has no documented client idempotency field.
                         # A plausible history match cannot prove we created that order.
@@ -164,7 +166,7 @@ class LiveService:
                 elif self.enabled and (state["buy"] or state["sell"]):
                     state["error"] = None
                     candles = []
-                    if state["buy"]:
+                    if state["buy"] and not recovered_buy:
                         try:
                             candles = client.candles(tick)
                         except QuidaxConnectionError as exc:
@@ -175,7 +177,7 @@ class LiveService:
                         state["market_error"] = str(exc)
                     else:
                         state["last_quote"] = quote
-                        intent = plan_order(state, candles, quote, tick)
+                        intent = plan_order(state, candles, quote, tick, allow_buy=not recovered_buy)
                 else:
                     state["error"] = None
             except (QuidaxConnectionError, InvalidOperation) as exc:
@@ -205,5 +207,5 @@ class LiveService:
                     break
                 depth = "ask_qty" if order["side"] == "buy" else "bid_qty"
                 quote[depth] = max(D(0), quote[depth] - order["qty"])
-                intent = plan_order(state, candles, quote, tick) if attempt < 2 else None
+                intent = plan_order(state, candles, quote, tick, allow_buy=not recovered_buy) if attempt < 2 else None
         return 1

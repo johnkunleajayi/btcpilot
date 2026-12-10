@@ -62,7 +62,7 @@ def target(slot):
     return qty, (slot["cost"] * D("1.02") / qty).quantize(D(1), rounding=ROUND_UP)
 
 
-def plan_order(state, candles, quote, tick):
+def plan_order(state, candles, quote, tick, *, allow_buy=True):
     open_orders = pending(state)
     # Keep a pending buy's wallet baseline free of overlapping BTCPilot activity.
     if any(order["status"] == "unknown" or order["side"] == "buy" for order in open_orders):
@@ -80,7 +80,7 @@ def plan_order(state, candles, quote, tick):
                     and qty * limit >= MINIMUM
                     and qty * (1 + FEE) <= available(wallet, "btc") - reserved_btc):
                 return create_intent(state, slot, "sell", limit, qty, tick)
-    if not state["buy"] or open_orders:
+    if not allow_buy or not state["buy"] or open_orders:
         return None
     event = detect(candles, tick)
     if event is None or event in state["events"]:
@@ -146,7 +146,7 @@ def reconcile_wallet_buy(state, order, data, executed, status):
     fills = order["fills"]
     recorded_qty = sum((fill["qty"] for fill in fills.values()), D(0))
     recorded_cost = sum((fill["gross"] for fill in fills.values()), D(0))
-    if executed < recorded_qty:
+    if executed < recorded_qty or (executed == recorded_qty and WALLET_FILL not in fills):
         raise QuidaxConnectionError("Quidax execution totals cannot yet be reconciled")
 
     before, after = order["wallet_before"], state["wallet"]
@@ -183,6 +183,10 @@ def reconcile_wallet_buy(state, order, data, executed, status):
         slot["holding"] = order["id"]
 
     update_order_snapshot(state, order, fills, executed, status)
+    order["exchange_status"] = status
+    if executed == order["qty"] and not after["ngn"]["locked"]:
+        # The entire submitted quantity is accounted for, with no funds left locked.
+        order["status"] = "filled"
 
 
 def update_order_snapshot(state, order, fills, executed, status):
@@ -213,9 +217,15 @@ def reconcile(state, order, data):
     trades = data.get("trades")
     if executed > order["qty"]:
         raise QuidaxConnectionError("Quidax execution exceeds the submitted quantity")
-    if order["side"] == "buy" and (WALLET_FILL in order["fills"] or (executed and trades in (None, []))):
-        reconcile_wallet_buy(state, order, data, executed, status)
-        return
+    if order["side"] == "buy" and executed:
+        try:
+            reconcile_wallet_buy(state, order, data, executed, status)
+        except QuidaxConnectionError:
+            if WALLET_FILL in order["fills"] or trades in (None, []):
+                raise
+            # Order-linked trades remain usable when wallet evidence is delayed.
+        else:
+            return
     if trades is None and not executed:
         trades = []
     if not isinstance(trades, list):
@@ -272,13 +282,6 @@ def reconcile(state, order, data):
 
     if total != executed or not set(order["fills"]).issubset(seen) or (status == "done" and not executed):
         raise QuidaxConnectionError("Quidax execution totals cannot yet be reconciled")
-    if order["side"] == "buy" and executed and data.get("avg_price"):
-        try:
-            reconcile_wallet_buy(state, order, data, executed, status)
-        except QuidaxConnectionError:
-            pass  # Valid order-linked trades can settle while the wallet is delayed.
-        else:
-            return
     slot.update(updated)
     update_order_snapshot(state, order, fills, executed, status)
     if order["side"] == "sell" and status in FINAL and not sell_quantity(slot["qty"]):
