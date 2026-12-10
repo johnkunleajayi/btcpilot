@@ -12,7 +12,7 @@ from app.main import create_app
 from app.security import CredentialVault, pkce
 from app.trading.engine import D, LOT
 from app.trading.live import (buy_ceiling, buy_reservation, fresh_state, live_reset, pending, plan_order,
-                              reconcile, target, update_wallet)
+                              reconcile, retained, sale_terms, target, update_wallet)
 from app.trading.live_service import LiveService
 from app.trading.quidax import Quidax, QuidaxConnectionError
 from app.trading.scheduler import synthetic_market
@@ -159,7 +159,7 @@ class LiveTests(TestCase):
         self.assertEqual(state["slots"][0]["cost"], D(2190))
         state.update(buy=False, sell=True)
         qty, limit = target(state["slots"][0])
-        self.assertGreaterEqual(qty * limit, D(2190) * D("1.02"))
+        self.assertGreaterEqual(qty * limit, sale_terms(state["slots"][0]).basis * D("1.02"))
         self.client.quote.return_value = dict(at=TICK + 900, bid=limit, bid_qty=D(1),
                                             ask=limit + 1, ask_qty=D(1))
         self.client.submit.return_value = "sell-123"
@@ -175,7 +175,10 @@ class LiveTests(TestCase):
                         price=leg("NGN", limit), total=leg("NGN", gross),
                         fee=leg("NGN", gross * D("0.001")))]))
         self.assertEqual(state["slots"][0]["qty"], 0)
-        self.assertGreaterEqual(state["slots"][0]["realized"], D("43.80"))
+        self.assertEqual(sale["fills"]["sell-fill"]["fee_source"], "reported")
+        self.assertEqual(retained(state, state["slots"][0])[0], D("0.00000997"))
+        self.assertAlmostEqual(state["slots"][0]["realized"],
+                               gross * D(".999") - D(2190) * qty / D(".00002997"), places=18)
         state.update(buy=True, sell=False)
         candles, quote = synthetic_market(TICK + 14400, TICK + 14400)
         next_order = plan_order(state, candles, quote, TICK + 14400)
@@ -268,7 +271,7 @@ class LiveTests(TestCase):
         slot = self.state()["slots"][0]
         self.assertEqual(slot["qty"], expected_qty)
         self.assertEqual(slot["cost"], expected_cost)
-        self.assertGreaterEqual(sell_qty * limit, expected_cost * D("1.02"))
+        self.assertGreaterEqual(sell_qty * limit, sale_terms(slot).basis * D("1.02"))
         sale = pending(self.state())[0]
         self.assertEqual((sale["side"], sale["qty"], sale["exchange_id"]), ("sell", sell_qty, "sell-123"))
         self.assertLess(sell_qty * D("1.001"), expected_qty)
@@ -344,8 +347,10 @@ class LiveTests(TestCase):
         self.assertEqual(saved["orders"][key]["remaining"], D(0))
         self.assertIsNone(saved["error"])
         sell_qty, sell_price = target(holding)
-        self.assertEqual((sell_qty, sell_price), (D("0.00005"), D(90622558)))
-        self.assertGreaterEqual(sell_qty * sell_price, holding["cost"] * D("1.02"))
+        self.assertEqual((sell_qty, sell_price), (D("0.00005"), D(75669987)))
+        sale = sale_terms(holding)
+        self.assertGreaterEqual(sell_qty * sell_price, sale.basis * D("1.02"))
+        self.assertLess(sell_qty * (sell_price - 1), sale.basis * D("1.02"))
         self.assertLessEqual(sell_qty * D("1.001"), holding["qty"])
         self.client.submit.assert_not_called()
 
@@ -432,6 +437,7 @@ class LiveTests(TestCase):
         update_wallet(state, WALLET, TICK + 900)
         sell = state["orders"][plan_order(state, [], quote, TICK + 900)]
         sell.update(exchange_id="sell-123", status="submitted")
+        basis = sale_terms(slot).basis
         half = qty / 2
         fill = dict(id="sell-fill", market={"id": "btcngn"}, volume=leg("BTC", half),
                     price=leg("NGN", limit), total=leg("NGN", half * limit))
@@ -445,9 +451,83 @@ class LiveTests(TestCase):
                                 "trades": [fill, {**fill, "id": "sell-fill-2"}]})
         self.assertEqual(sell["fills"]["sell-fill"]["fee"], half * D("0.001"))
         self.assertEqual(sell["fills"]["sell-fill"]["currency"], "btc")
-        self.assertAlmostEqual(slot["realized"], qty * limit - D(2190), places=18)
-        self.assertGreaterEqual(qty * limit - D(2190), D(2190) * D("0.02"))
+        self.assertAlmostEqual(slot["realized"], qty * limit - basis, places=18)
+        self.assertGreaterEqual(qty * limit - basis, basis * D("0.02"))
         self.assertEqual(slot["qty"], 0)
+
+    def test_reference_sale_preserves_residual_basis_and_limits_subsequent_cycles(self):
+        state = self.state()
+        live_reset(state, D(15000), "exact")
+        state.update(buy=False, sell=True)
+        slot = state["slots"][0]
+        slot.update(qty=D("0.00005994"), cost=D("4442.28222"), holding="original")
+        sale = sale_terms(slot)
+        self.assertEqual((sale.qty, sale.btc_fee, sale.debit, sale.residual_qty),
+                         (D("0.00005"), D("0.00000005"), D("0.00005005"), D("0.00000989")))
+        self.assertEqual(target(slot), (sale.qty, D(75669987)))
+        self.assertEqual(sale.basis.quantize(D(".0000001")), D("3709.3130649"))
+        self.assertEqual(sale.residual_basis.quantize(D(".01")), D("732.97"))
+        self.assertGreaterEqual(sale.qty * target(slot)[1], D(1000))
+        self.assertLess(sale.qty * (target(slot)[1] - 1), sale.basis * D("1.02"))
+
+        for cycle in range(3):
+            tick = TICK + cycle * 14400
+            state.update(buy=False, sell=True)
+            sale = sale_terms(slot)
+            qty, price = target(slot)
+            quote = dict(bid=price, bid_qty=D(1), ask=price + 1, ask_qty=D(1))
+            key = plan_order(state, [], quote, tick)
+            order = state["orders"][key]
+            order.update(status="submitted", exchange_id=f"sell-{cycle}")
+            payload = dict(id=order["exchange_id"], market="btcngn", side="sell", status="done",
+                           executed_volume=leg("BTC", qty), trades=[dict(
+                               id=f"fill-{cycle}", volume=leg("BTC", qty),
+                               price=leg("NGN", price), total=leg("NGN", qty * price),
+                           )])
+            previous_realized = slot["realized"]
+            reconcile(state, order, payload)
+            previous_snapshot = deepcopy(state)
+            reconcile(state, order, payload)
+            self.assertEqual(state, previous_snapshot)
+            self.assertAlmostEqual(slot["realized"] - previous_realized, qty * price - sale.basis, places=18)
+            self.assertEqual(order["detached_dust"], {"qty": sale.residual_qty, "cost": sale.residual_basis})
+            held, basis = retained(state, slot)
+            self.assertGreater(held, D(0))
+            state.update(buy=True, sell=False)
+            candles, quote = synthetic_market(tick, tick)
+            quote["ask"] = D(73000000)
+            key = plan_order(state, candles, quote, tick)
+            buy = state["orders"][key]
+            self.assertEqual(buy["slot"], slot["id"])
+            self.assertEqual(buy["total_budget"], D(5000) - basis)
+            self.assertLessEqual(buy_reservation(buy) + basis, D(5000))
+            buy.update(exchange_id=f"buy-{cycle}", status="submitted")
+            reconcile(state, buy, buy_fill(buy["exchange_id"], qty=str(buy["qty"])))
+            self.assertLessEqual(slot["cost"] + basis, D(5000))
+            self.assertEqual(slot["budget"], D(5000))
+            self.assertEqual([s["cost"] for s in state["slots"][1:]], [D(0), D(0)])
+
+    def test_pending_sell_keeps_its_limit_and_cancellation_keeps_sellable_btc(self):
+        state = self.state()
+        state.update(buy=False, sell=True)
+        slot = state["slots"][0]
+        slot.update(qty=D(".00005994"), cost=D("4442.28222"), holding="bought", target=D(80000000))
+        quote = dict(bid=D(80000000), bid_qty=D(1), ask=D(80000001), ask_qty=D(1))
+        key = plan_order(state, [], quote, TICK)
+        order = state["orders"][key]
+        order.update(exchange_id="sell-existing", status="submitted")
+        with self.assertRaisesRegex(ValueError, "finish"):
+            self.service.action(self.user, "target", SimpleNamespace(slot=slot["id"], holding="bought", price="76000000"))
+        self.assertIsNone(plan_order(state, [], quote, TICK + 900))
+        payload = dict(id="sell-existing", market="btcngn", side="sell", status="partially_filled_before_cancelled",
+                       executed_volume=leg("BTC", ".00002"), trades=[dict(
+                           id="partial-sell", volume=leg("BTC", ".00002"), price=leg("NGN", 80000000),
+                           total=leg("NGN", 1600), fee=leg("BTC", ".00000002"))])
+        reconcile(state, order, payload)
+        self.assertEqual(order["limit"], D(80000000))
+        self.assertEqual(slot["target"], D(80000000))
+        self.assertEqual(slot["qty"], D(".00003992"))
+        self.assertEqual(retained(state, slot), (D(0), D(0)))
 
     def test_fixed_fee_does_not_depend_on_reported_currency_or_amount(self):
         state = self.state()

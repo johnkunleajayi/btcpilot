@@ -24,7 +24,8 @@ from .config import load_config
 from .trading.engine import FEE, PENDING, amount, audit, cancel, override, reconcile_paper, reserve, reset, sell_terms
 from .trading.scheduler import fixture, run_tick, synthetic_market
 from .security import CredentialVault, equal, pkce, token
-from .trading.live import buy_reservation, fresh_state, pending, target
+from .trading.live import (buy_reservation, fresh_state, pending, retained, sale_terms as live_sale_terms,
+                           target)
 from .trading.live_service import LiveService
 from .trading.market import dashboard_market, observe_market
 from .trading.quidax import QuidaxConnectionError
@@ -146,17 +147,35 @@ def create_app(config=None, store=None):
         quote = state.get("last_quote")
         slots = []
         for slot in state["slots"]:
-            qty, sell_target = target(slot) if live_mode else sell_terms(slot)
-            multiplier = 1 if live_mode else 1 - FEE
+            live_details = {}
             market_bid = market.get("bid")
-            market_profit = (qty * market_bid * multiplier - slot["cost"]
+            if live_mode:
+                sale = live_sale_terms(slot)
+                qty, sell_target = target(slot, sale)
+                basis = sale.basis
+                retained_qty, retained_cost = retained(state, slot)
+                live_details = {
+                    "disposed_cost": basis, "retained_qty": retained_qty, "retained_cost": retained_cost,
+                    "retained_value": retained_qty * market_bid if market_bid is not None else None,
+                    "buying_allowance": max(Decimal(0), slot["budget"] - slot["cost"] - retained_cost),
+                    "realized_modeled": any(
+                        fill.get("fee_source") != "reported"
+                        for order in state["orders"].values() if order["slot"] == slot["id"] and order["side"] == "sell"
+                        for fill in order["fills"].values()
+                    ),
+                }
+            else:
+                qty, sell_target = sell_terms(slot)
+                basis = slot["cost"]
+            multiplier = 1 if live_mode else 1 - FEE
+            market_profit = (qty * market_bid * multiplier - basis
                              if qty and market_bid is not None else None)
             slots.append({
-                **slot, "sell_target": sell_target, "market_profit": market_profit,
-                "market_return": market_profit * 100 / slot["cost"]
-                if market_profit is not None and slot["cost"] else None,
-                "estimated": qty * quote["bid"] * multiplier - slot["cost"]
-                if quote and slot["qty"] else None,
+                **slot, **live_details, "sell_target": sell_target, "market_profit": market_profit,
+                "market_return": market_profit * 100 / basis
+                if market_profit is not None and basis else None,
+                "estimated": qty * quote["bid"] * multiplier - basis
+                if quote and (qty if live_mode else slot["qty"]) else None,
                 "average_buy": slot["buy_value"] / slot["buy_qty"] if slot["buy_qty"] else None,
             })
         reserved = (sum((buy_reservation(o)

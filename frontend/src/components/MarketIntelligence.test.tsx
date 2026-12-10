@@ -49,6 +49,23 @@ test('labels ticker quotes as reference prices and explains unavailable candle s
   expect(screen.getByText(/Finalized one-minute candle history is incomplete or unavailable/)).toBeTruthy()
 })
 
+test('distinguishes retained BTC value from modeled realized profit and the remaining exposure allowance', () => {
+  const slot: Slot = {
+    id: 'one', holding: null, budget: '5000', qty: '0', cost: '0', realized: '74.186285',
+    buy_fee: '0', sell_target: null, estimated: null, average_buy: null,
+    disposed_cost: '0', retained_qty: '0.00000989', retained_cost: '732.969155',
+    retained_value: '748.376', buying_allowance: '4267.030845', realized_modeled: true,
+  }
+  render(<PositionCard slot={slot} index={0} busy={false} submit={vi.fn()} />)
+  expect(screen.getByText('Realized P&L (modeled fees)')).toBeTruthy()
+  expect(screen.getByText('₦74.19')).toBeTruthy()
+  expect(screen.getByText('Retained BTC estimated value')).toBeTruthy()
+  expect(screen.getByText('₦748.38')).toBeTruthy()
+  expect(screen.getByText('₦732.97')).toBeTruthy()
+  expect(screen.getByText('₦4,267.03')).toBeTruthy()
+  expect(screen.getByText('Awaiting purchase')).toBeTruthy()
+})
+
 test('shows awaiting purchase for empty positions and Quidax P&L for managed holdings', () => {
   const base: Slot = {
     id: 'one', holding: null, budget: '5000', qty: '0', cost: '0', realized: '0',

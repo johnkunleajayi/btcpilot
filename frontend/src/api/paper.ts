@@ -12,6 +12,12 @@ export type Slot = {
   average_buy: string | null
   market_profit?: string | null
   market_return?: string | null
+  disposed_cost?: string
+  retained_qty?: string
+  retained_cost?: string
+  retained_value?: string | null
+  buying_allowance?: string
+  realized_modeled?: boolean
 }
 
 type BuyCondition = 'unavailable' | 'waiting_dip' | 'waiting_rebound' | 'opportunity'

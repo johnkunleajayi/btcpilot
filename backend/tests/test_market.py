@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from decimal import Decimal as D
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -6,6 +7,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 from app.main import create_app
+from app.security import pkce
 from app.trading.engine import account, buy_conditions, detect, reset
 from app.trading.live import fresh_state
 from app.trading.market import dashboard_market, observe_market
@@ -71,12 +73,13 @@ class MarketTests(TestCase):
         db = Mock()
         user = uuid4()
         db.identify.return_value = user
+        db.limited.return_value = False
         paper = account()
         db.read.return_value = (paper, {"id": user})
         live = fresh_state()
         live["cash"] = D(15000)
         reset(live, D(15000), "allocation")
-        live["slots"][0].update(qty=D("0.00007992"), cost=D(5000))
+        live["slots"][0].update(qty=D("0.00007992"), cost=D(5000), holding="fixture")
         snapshot = dict(tick=4500, observed_at=4510, last=D(72000000), bid=D(73000000),
                         ask=D(74000000), high=None, dip=None, rebound=None,
                         status="unavailable", event=None)
@@ -85,13 +88,22 @@ class MarketTests(TestCase):
         client.cookies.set("pilot_session", "session")
         with patch("app.main.time.time", return_value=4515), \
                 patch("app.main.LiveService.get", return_value=(True, live)), \
+                patch("app.main.LiveService.edit", return_value=nullcontext({"state": live})), \
                 patch("app.main.observe_market") as observer:
             paper_response = client.get("/api/dashboard").json()
             live_response = client.get("/api/dashboard?mode=live").json()
+            preview = client.post("/api/live/action/preview", headers={"X-CSRF-Token": pkce("session")},
+                                  json={"slot": live["slots"][0]["id"], "holding": "fixture",
+                                        "price": "73000000"}).json()
         self.assertEqual(paper_response["market"], live_response["market"])
         self.assertEqual(live_response["market"]["bid"], "73000000")
-        self.assertEqual(D(live_response["slots"][0]["market_profit"]), D(110))
-        self.assertEqual(D(live_response["slots"][0]["market_return"]), D("2.2"))
+        live_slot = live_response["slots"][0]
+        basis = D(5000) * D("0.00007007") / D("0.00007992")
+        self.assertEqual(D(live_slot["disposed_cost"]), basis)
+        self.assertEqual(D(live_slot["market_profit"]), D(5110) - basis)
+        self.assertEqual(D(live_slot["market_return"]), (D(5110) - basis) * 100 / basis)
+        self.assertEqual(D(preview["profit"]), D(live_slot["market_profit"]))
+        self.assertEqual(D(preview["percent"]), D(live_slot["market_return"]))
         self.assertIsNone(live_response["slots"][1]["sell_target"])
         observer.assert_not_called()
 

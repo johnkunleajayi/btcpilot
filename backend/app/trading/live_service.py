@@ -7,7 +7,7 @@ from cryptography.exceptions import InvalidTag
 
 from ..store import decode, record
 from .engine import D, amount
-from .live import WALLET_FILL, fresh_state, history_candidates, live_reset, pending, plan_order, reconcile, target, update_wallet
+from .live import WALLET_FILL, fresh_state, history_candidates, live_reset, pending, plan_order, reconcile, sale_terms, update_wallet
 from .quidax import Quidax, QuidaxConnectionError, fresh_quote
 
 
@@ -98,14 +98,15 @@ class LiveService:
                 slot = next((s for s in state["slots"] if s["id"] == payload.slot), None)
                 if not slot or not slot["holding"] or slot["holding"] != payload.holding:
                     raise ValueError("This live holding changed")
-                qty, _ = target(slot)
+                sale = sale_terms(slot)
+                qty = sale.qty
                 price = amount(payload.price or "", Decimal(1))
                 if not qty:
                     raise ValueError("No sellable BTC in this position")
                 if operation == "preview":
-                    profit = qty * price - slot["cost"]
+                    profit = qty * price - sale.basis
                     return dict(slot=slot["id"], holding=slot["holding"], qty=qty, target=price,
-                                profit=profit, percent=100 * profit / slot["cost"])
+                                profit=profit, percent=100 * profit / sale.basis if sale.basis else D(0))
                 if any(o["slot"] == slot["id"] for o in pending(state)):
                     raise ValueError("Wait for the current exchange order to finish before editing its target")
                 slot["target"] = price

@@ -2,6 +2,7 @@
 from copy import deepcopy
 from datetime import datetime
 from decimal import ROUND_DOWN, ROUND_UP
+from typing import NamedTuple
 from uuid import uuid4
 
 from .engine import D, FEE, LOT, MINIMUM, PENDING, account, detect, reset
@@ -53,13 +54,45 @@ def sell_quantity(btc):
     return (btc / (1 + FEE)).quantize(LOT, rounding=ROUND_DOWN)
 
 
-def target(slot):
-    qty = sell_quantity(slot["qty"])
-    if not qty:
-        return qty, None
+class Sale(NamedTuple):
+    qty: D
+    btc_fee: D
+    debit: D
+    basis: D
+    residual_qty: D
+    residual_basis: D
+
+
+def sale_terms(slot, qty=None, btc_fee=None):
+    if qty is None:
+        qty = sell_quantity(slot["qty"])
+    if btc_fee is None:
+        btc_fee = qty * FEE
+    debit = qty + btc_fee
+    if debit > slot["qty"]:
+        raise QuidaxConnectionError("Quidax sale exceeded the managed position")
+    basis = slot["cost"] * debit / slot["qty"] if debit else D(0)
+    return Sale(qty, btc_fee, debit, basis, slot["qty"] - debit, slot["cost"] - basis)
+
+
+def target(slot, sale=None):
+    if sale is None:
+        sale = sale_terms(slot)
+    if not sale.qty:
+        return sale.qty, None
     if slot["target"] is not None:
-        return qty, slot["target"]
-    return qty, (slot["cost"] * D("1.02") / qty).quantize(D(1), rounding=ROUND_UP)
+        return sale.qty, slot["target"]
+    return sale.qty, (max(MINIMUM, sale.basis * D("1.02")) / sale.qty).quantize(D(1), rounding=ROUND_UP)
+
+
+def retained(state, slot):
+    dust = [order["detached_dust"] for order in state["orders"].values()
+            if order["slot"] == slot["id"] and "detached_dust" in order]
+    return sum((lot["qty"] for lot in dust), D(0)), sum((lot["cost"] for lot in dust), D(0))
+
+
+def buying_allowance(state, slot):
+    return max(D(0), slot["budget"] - slot["cost"] - retained(state, slot)[1])
 
 
 def plan_order(state, candles, quote, tick, *, allow_buy=True):
@@ -75,10 +108,11 @@ def plan_order(state, candles, quote, tick, *, allow_buy=True):
         for slot in state["slots"]:
             if slot["id"] in busy_slots:
                 continue
-            qty, limit = target(slot)
+            sale = sale_terms(slot)
+            qty, limit = target(slot, sale)
             if (limit is not None and quote["bid"] >= limit and quote["bid_qty"] >= qty
                     and qty * limit >= MINIMUM
-                    and qty * (1 + FEE) <= available(wallet, "btc") - reserved_btc):
+                    and sale.debit <= available(wallet, "btc") - reserved_btc):
                 return create_intent(state, slot, "sell", limit, qty, tick)
     if not allow_buy or not state["buy"] or open_orders:
         return None
@@ -89,7 +123,7 @@ def plan_order(state, candles, quote, tick, *, allow_buy=True):
     for slot in state["slots"]:
         if slot["qty"] or slot["id"] in busy_slots:
             continue
-        funded = min(slot["budget"], state["cash"])
+        funded = min(buying_allowance(state, slot), state["cash"])
         qty = min(funded / buy_ceiling(D(1), limit), quote["ask_qty"]).quantize(LOT, rounding=ROUND_DOWN)
         if qty * limit >= MINIMUM and buy_ceiling(qty, limit) <= funded:
             return create_intent(state, slot, "buy", limit, qty, tick, event, total_budget=funded)
@@ -167,7 +201,7 @@ def reconcile_wallet_buy(state, order, data, executed, status):
 
         slot = next(s for s in state["slots"] if s["id"] == order["slot"])
         spent = cost - recorded_cost
-        if cost > order.get("total_budget", slot["budget"]) or slot["cost"] + spent > slot["budget"]:
+        if cost > order.get("total_budget", slot["budget"]) or spent > buying_allowance(state, slot):
             raise QuidaxConnectionError("Quidax purchase exceeded the authorized budget")
         new_qty = executed - recorded_qty
         fee = new_qty * FEE
@@ -253,16 +287,25 @@ def reconcile(state, order, data):
             continue
         seen.add(key)
         total += qty
+        if order["side"] == "sell" and trade.get("fee") is not None:
+            fee_data = trade["fee"]
+            currency = str(fee_data.get("unit", "")).lower() if isinstance(fee_data, dict) else ""
+            if currency not in {"btc", "ngn"}:
+                raise QuidaxConnectionError("Quidax reported an unsupported sell fee")
+            fill.update(fee=units(fee_data, currency), currency=currency, fee_source="reported")
         if previous := fills.get(key):
-            if any(previous.get(field) != value for field, value in fill.items()):
+            compared = {k: v for k, v in fill.items() if k not in {"fee", "currency", "fee_source"}
+                        or previous.get("fee_source") == "reported"}
+            if any(previous.get(field) != value for field, value in compared.items()):
                 raise QuidaxConnectionError("Quidax changed a recorded fill")
             continue
-        fee = qty * FEE
-        fill.update(fee=fee, currency="btc", fee_source="modeled")
+        if "fee" not in fill:
+            fill.update(fee=qty * FEE, currency="btc", fee_source="modeled")
+        fee = fill["fee"]
         if order["side"] == "buy":
             net_qty = qty - fee
-            if (price > order["limit"] or updated["cost"] + gross
-                    > min(updated["budget"], order.get("total_budget", updated["budget"]))):
+            if (price > order["limit"] or gross > buying_allowance(state, updated)
+                    or updated["cost"] + gross > order.get("total_budget", updated["budget"])):
                 raise QuidaxConnectionError("Quidax purchase exceeded the reserved budget or price")
             updated["qty"] += net_qty
             updated["cost"] += gross
@@ -271,13 +314,13 @@ def reconcile(state, order, data):
             updated["buy_fee"] += fee
             updated["holding"] = order["id"]
         else:
-            debit = qty + fee
-            if price < order["limit"] or debit > updated["qty"]:
-                raise QuidaxConnectionError("Quidax sale exceeded the managed position or price limit")
-            cost = updated["cost"] * debit / updated["qty"]
-            updated["qty"] -= debit
-            updated["cost"] -= cost
-            updated["realized"] += gross - cost
+            sale = sale_terms(updated, qty, fee if fill["currency"] == "btc" else D(0))
+            proceeds = gross - fee if fill["currency"] == "ngn" else gross
+            if price < order["limit"] or proceeds < 0:
+                raise QuidaxConnectionError("Quidax sale exceeded the price or proceeds limit")
+            updated["qty"] = sale.residual_qty
+            updated["cost"] = sale.residual_basis
+            updated["realized"] += proceeds - sale.basis
         fills[key] = fill
 
     if total != executed or not set(order["fills"]).issubset(seen) or (status == "done" and not executed):
@@ -287,6 +330,5 @@ def reconcile(state, order, data):
     if order["side"] == "sell" and status in FINAL and not sell_quantity(slot["qty"]):
         if slot["qty"]:
             order["detached_dust"] = {"qty": slot["qty"], "cost": slot["cost"]}
-            slot["realized"] -= slot["cost"]
         slot.update(qty=D(0), cost=D(0), target=None, holding=None, buy_value=D(0),
                     buy_qty=D(0), buy_fee=D(0), buy_fee_ngn=D(0))

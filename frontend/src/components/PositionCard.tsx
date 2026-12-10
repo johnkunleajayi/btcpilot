@@ -9,6 +9,8 @@ export function PositionCard({ slot, index, marketBid, busy, submit }: {
   const [price, setPrice] = useState(slot.sell_target ?? '')
   const [preview, setPreview] = useState<Preview>()
   const holding = Number(slot.qty) > 0
+  const live = slot.disposed_cost != null
+  const hasRetained = Number(slot.retained_qty ?? '0') > 0
   const canSetTarget = slot.holding && slot.sell_target !== null
   const marketReturn = slot.market_return == null ? null : Number(slot.market_return)
 
@@ -25,9 +27,16 @@ export function PositionCard({ slot, index, marketBid, busy, submit }: {
         <Metric title="Cost basis">{format(slot.cost)}</Metric>
         <Metric title="Sell target · NGN/BTC">{format(slot.sell_target)}</Metric>
         <Metric title="Best bid · Quidax snapshot">{format(marketBid ?? null)}</Metric>
-        <Metric title="Est. net P&amp;L at snapshot bid">{format(slot.market_profit ?? null)}</Metric>
+        {live && <Metric title="Basis of BTC to be disposed of">{format(slot.disposed_cost ?? null)}</Metric>}
+        <Metric title={live ? 'Est. P&L on sale at snapshot bid' : 'Est. net P&L at snapshot bid'}>{format(slot.market_profit ?? null)}</Metric>
       </>}
-      <Metric title="Realized P&amp;L">{format(slot.realized)}</Metric>
+      <Metric title={slot.realized_modeled ? 'Realized P&L (modeled fees)' : 'Realized P&L'}>{format(slot.realized)}</Metric>
+      {hasRetained && <>
+        <Metric title="Retained BTC">{slot.retained_qty}</Metric>
+        <Metric title="Retained BTC cost basis">{format(slot.retained_cost ?? null)}</Metric>
+        <Metric title="Retained BTC estimated value">{format(slot.retained_value ?? null)}</Metric>
+      </>}
+      {live && <Metric title="New buy exposure allowance">{format(slot.buying_allowance ?? null)}</Metric>}
     </dl>
     {holding && marketReturn !== null && <div className="mb-4 grid gap-2 text-sm">
       <label className="grid gap-2">
@@ -54,7 +63,7 @@ export function PositionCard({ slot, index, marketBid, busy, submit }: {
       <button disabled={busy}>Preview target</button>
     </form>}
     {preview && <div className="mt-4 grid gap-3" aria-live="polite">
-      <p>Estimated net P&amp;L {format(preview.profit)} ({Number(preview.percent).toFixed(2)}%)
+      <p>{live ? 'Estimated net P&L on sale' : 'Estimated net P&L'} {format(preview.profit)} ({Number(preview.percent).toFixed(2)}%)
         at {format(preview.target)} per BTC.</p>
       <button disabled={busy} onClick={async () => {
         try {
