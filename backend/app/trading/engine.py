@@ -179,9 +179,12 @@ def fill(state, order, fill_id, qty, price):
         state["btc"] -= qty
         slot["qty"] -= qty
         slot["cost"] -= cost
-        slot["realized"] += value - fee - cost
+        realized = value - fee - cost
+        slot["realized"] += realized
     order["fills"][fill_id] = dict(qty=qty, price=price, fee=fee,
                                    currency="BTC" if order["side"] == "buy" else "NGN")
+    if order["side"] == "sell":
+        order["fills"][fill_id]["realized_pnl"] = realized
     order["remaining"] -= qty
     order["status"] = "partial" if order["remaining"] else "filled"
     if order["side"] == "sell" and order["status"] == "filled" and slot["qty"] < LOT:

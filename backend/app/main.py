@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .chart_market import chart_router
 from .config import load_config
+from .order_history import summarize_orders
 from .trading.engine import FEE, PENDING, amount, audit, cancel, override, reconcile_paper, reserve, reset, sell_terms
 from .trading.scheduler import fixture, run_tick, synthetic_market
 from .security import CredentialVault, equal, pkce, token
@@ -181,11 +182,7 @@ def create_app(config=None, store=None):
         reserved = (sum((buy_reservation(o)
                          for o in pending(state) if o["side"] == "buy"), Decimal(0))
                     if live_mode else reserve(state))
-        orders = list(state["orders"].values())
-        if live_mode:
-            orders = [{key: order[key] for key in (
-                "id", "side", "qty", "status", "limit", "exchange_id", "remaining", "fills"
-            )} for order in orders]
+        orders = summarize_orders(state, live=live_mode)
         return json_response({
             **metadata,
             "authenticated": True, "profile": profile, "csrf": pkce(session), "reset_id": uuid4().hex,

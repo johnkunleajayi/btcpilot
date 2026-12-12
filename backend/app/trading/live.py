@@ -320,7 +320,8 @@ def reconcile(state, order, data):
                 raise QuidaxConnectionError("Quidax sale exceeded the price or proceeds limit")
             updated["qty"] = sale.residual_qty
             updated["cost"] = sale.residual_basis
-            updated["realized"] += proceeds - sale.basis
+            fill["realized_pnl"] = proceeds - sale.basis
+            updated["realized"] += fill["realized_pnl"]
         fills[key] = fill
 
     if total != executed or not set(order["fills"]).issubset(seen) or (status == "done" and not executed):

@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 from cryptography.exceptions import InvalidTag
 
+from ..order_history import record_exchange_observation
 from ..store import decode, record
 from .engine import D, amount
 from .live import WALLET_FILL, fresh_state, history_candidates, live_reset, pending, plan_order, reconcile, sale_terms, update_wallet
@@ -153,7 +154,12 @@ class LiveService:
                 self.refresh(row, client)
                 for order in pending(state):
                     if order["exchange_id"]:
-                        reconcile(state, order, client.order(order["exchange_id"]))
+                        data = client.order(order["exchange_id"])
+                        before = (order["status"], order["remaining"])
+                        reconcile(state, order, data)
+                        if before != (order["status"], order["remaining"]):
+                            order["reconciled_at"] = int(time.time())
+                        record_exchange_observation(order, data)
                         recovered_buy |= WALLET_FILL in order["fills"] and order["status"] == "filled"
                     else:
                         # This endpoint has no documented client idempotency field.

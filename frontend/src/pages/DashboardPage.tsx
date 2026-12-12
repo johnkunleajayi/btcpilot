@@ -4,6 +4,7 @@ import { AccountMenu } from '../components/AccountMenu'
 import { BitcoinChart } from '../components/BitcoinChart'
 import { MarketIntelligence } from '../components/MarketIntelligence'
 import { Metric } from '../components/Metric'
+import { OrderHistory } from '../components/OrderHistory'
 import { PositionCard } from '../components/PositionCard'
 import { format } from '../format'
 
@@ -171,19 +172,7 @@ export function DashboardPage() {
             slot={slot} index={index} marketBid={account.market?.bid} busy={busy} submit={submit} />)}
         </div> : <p>Set an allocation to create three position budgets.</p>}
       </section>
-      <section className={panel}>
-        <h2 className="mb-3 text-2xl font-semibold">Order history</h2>
-        {account.orders.length ? [...account.orders].reverse().map(order => <details
-          key={order.id} className="border-b border-border py-2 last:border-0">
-          <summary className="cursor-pointer">
-            <span className="capitalize">{order.side}</span> {order.qty} BTC · {order.status} · limit {format(order.limit)}
-          </summary>
-          <p className="mt-2">{order.exchange_id ?? 'Awaiting exchange order ID'} · {order.remaining} BTC remaining</p>
-          {Object.entries(order.fills).map(([id, fill]) => <p key={id}>
-            {fill.qty} BTC at {format(fill.price)} · {fill.fee_source === 'modeled' ? 'modeled fee' : 'fee'} {fill.fee} {fill.currency}
-          </p>)}
-        </details>) : <p>{live ? 'No live orders yet.' : 'No paper orders yet.'}</p>}
-      </section>
+      <OrderHistory orders={account.orders} live={live === true} />
       {account.archive.length > 0 && <section className={panel}>
         <h2 className="mb-3 text-2xl font-semibold">Archived positions</h2>
         {account.archive.map(slot => <p key={slot.id} className="py-1">{slot.qty} BTC detached · {format(slot.cost)} cost basis · {format(slot.realized)} realized</p>)}

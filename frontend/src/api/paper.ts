@@ -39,10 +39,21 @@ export type MarketObservation = {
   next_at: number
 }
 
-type Fill = { qty: string; price: string; fee: string; currency: string; fee_source?: 'modeled' }
-type Order = {
+export type OrderTime = {
+  at: string
+  source: 'exchange_fill' | 'exchange_fill_partial_times' | 'simulated_quote' | 'exchange_completed'
+    | 'simulated_terminal' | 'reconciled' | 'submission_attempt' | 'exchange_created'
+    | 'simulated_created' | 'scheduled_intent'
+}
+
+export type Order = {
   id: string; side: 'buy' | 'sell'; qty: string; status: string; limit: string
-  exchange_id: string | null; remaining: string; fills: Record<string, Fill>
+  exchange_id: string | null; remaining: string
+  position: number | null; filled_qty: string; trade_value: string | null; average_price: string | null
+  average_source: 'wallet' | 'fills'
+  fees: {currency: string; amount: string; source: 'confirmed' | 'modeled' | 'simulated' | 'recorded'}[]
+  realized_pnl: string | null; realized_modeled: boolean
+  history_time: OrderTime | null; history_times: OrderTime[]
 }
 
 export type Profile = {
